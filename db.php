@@ -1,7 +1,8 @@
 <?php
 declare(strict_types=1);
 
-$host    = getenv('DB_HOST') ?: '127.0.0.1';
+$host    = getenv('DB_HOST') ?: 'localhost';
+$port    = getenv('DB_PORT') ?: '3306';
 $db      = getenv('DB_NAME') ?: 'labo_seeds';
 $user    = getenv('DB_USER') ?: 'root';
 $pass    = getenv('DB_PASS') ?: '';
