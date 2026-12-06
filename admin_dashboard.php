@@ -1,3311 +1,4031 @@
 <?php
-declare(strict_types=1);
-
-session_start();
-
-$role = (string)($_SESSION['role'] ?? '');
-if (!isset($_SESSION['user_id']) || !in_array($role, ['admin', 'admin_agriculturist'], true)) {
-    header('Location: login.php');
-    exit;
+if (session_status() === PHP_SESSION_NONE) {
+    ini_set('session.use_strict_mode', '1');
+    session_start();
 }
 
-require_once __DIR__ . '/db.php';
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
 
-$currentUserId = (int)$_SESSION['user_id'];
-$currentName   = (string)($_SESSION['full_name'] ?? 'Fermin V. Loredo');
-$currentTitle  = (string)($_SESSION['position_title'] ?? 'Municipal Agriculturist');
-$currentRole   = (string)($_SESSION['role'] ?? 'admin_agriculturist');
+
+date_default_timezone_set('Asia/Manila');
+
+// ---- Config ---------------------------------------------------------------
+$ALLOW_DEMO_SESSION = false;                 // true ONLY on a local dev machine
+$OMAG_LOGO = 'assets/omag-logo.png';         // drop your OMAg logo here
+$LGU_LOGO  = 'assets/labo-seal.png';         // drop the Municipality of Labo seal here
+
+function logo_slot(string $src, string $alt, string $cls = 'w-9 h-9', string $fallback = 'LOGO'): string {
+    $s = htmlspecialchars($src, ENT_QUOTES); $a = htmlspecialchars($alt, ENT_QUOTES); $f = htmlspecialchars($fallback);
+    return '<span class="relative inline-flex ' . $cls . ' shrink-0 items-center justify-center rounded-lg border border-dashed border-slate-400/70 bg-white/80 text-[8px] font-bold leading-tight text-slate-500 text-center overflow-hidden">'
+         . $f . '<img src="' . $s . '" alt="' . $a . '" class="absolute inset-0 h-full w-full bg-white object-contain" onerror="this.remove()"></span>';
+}
+
+if (empty($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
+    if ($ALLOW_DEMO_SESSION) {
+        $_SESSION['logged_in'] = true;
+        $_SESSION['user_id']   = 1;
+        $_SESSION['full_name'] = 'Fermin V. Loredo';
+        $_SESSION['position']  = 'Acting Municipal Agriculturist';
+        $_SESSION['role']      = 'admin';
+    } else {
+        header("Location: login.php");
+        exit;
+    }
+}
+
+if (($_SESSION['role'] ?? '') !== 'admin') {
+    header("Location: login.php?error=unauthorized");
+    exit;
+}
 
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
 
-$pwMessage = '';
-$pwError   = '';
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_password'])) {
-    $submittedToken = (string)($_POST['csrf_token'] ?? '');
-    $currentPw      = (string)($_POST['current_password'] ?? '');
-    $newPw          = (string)($_POST['new_password'] ?? '');
-    $confirmPw      = (string)($_POST['confirm_password'] ?? '');
-
-    if (!hash_equals($_SESSION['csrf_token'], $submittedToken)) {
-        $pwError = 'Invalid security token. Please refresh and try again.';
-    } elseif ($currentPw === '' || $newPw === '' || $confirmPw === '') {
-        $pwError = 'Please complete all password fields.';
-    } elseif (strlen($newPw) < 8) {
-        $pwError = 'New password must be at least 8 characters long.';
-    } elseif ($newPw !== $confirmPw) {
-        $pwError = 'New password and confirmation do not match.';
-    } elseif ($newPw === $currentPw) {
-        $pwError = 'New password must be different from your current password.';
-    } else {
-        try {
-            $stmt = $pdo->prepare("SELECT password_hash FROM users WHERE id = :id AND is_active = 1 LIMIT 1");
-            $stmt->execute(['id' => $currentUserId]);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            if (!$row || !password_verify($currentPw, (string)$row['password_hash'])) {
-                $pwError = 'Current password is incorrect.';
-            } else {
-                $newHash = password_hash($newPw, PASSWORD_DEFAULT);
-                $upd = $pdo->prepare("UPDATE users SET password_hash = :hash WHERE id = :id");
-                $upd->execute(['hash' => $newHash, 'id' => $currentUserId]);
-                session_regenerate_id(true);
-                $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
-                $pwMessage = 'Password updated successfully.';
-            }
-        } catch (Throwable $e) {
-            error_log('Admin password update error: ' . $e->getMessage());
-            $pwError = 'Unable to update password right now.';
-        }
+function verify_csrf(): void {
+    $token = $_POST['csrf_token'] ?? '';
+    if (!is_string($token) || !hash_equals($_SESSION['csrf_token'] ?? '', $token)) {
+        http_response_code(403);
+        die('Invalid or missing security token. Please refresh the page and try again.');
     }
 }
 
-$barangays = [];
-$batches   = [];
-$stats     = [
-    'total_rice_ha' => 2860.19,
-    'irrigated_ha'  => 1662.34,
-    'rainfed_ha'    => 1197.85,
-    'brgy_count'    => 52,
-];
+// Database connection to seeds_labo
+$host    = 'localhost';
+$dbname  = 'seeds_labo';
+$dbuser  = 'root';
+$dbpass  = '';
+$charset = 'utf8mb4';
 
 try {
-    $barangays = $pdo->query("
-        SELECT id, barangay_name, dominant_ecosystem, total_rice_ha, center_lat, center_lng
-        FROM barangays
-        ORDER BY barangay_name ASC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    $pdo = new PDO("mysql:host={$host};dbname={$dbname};charset={$charset}", $dbuser, $dbpass, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    error_log("Database connection failed: " . $e->getMessage());
+    die("Unable to connect to the database. Please contact the system administrator.");
+}
 
-    if (!empty($barangays)) {
-        $dbTotalHa = 0.0;
-        $dbIrrHa   = 0.0;
-        $dbRainHa  = 0.0;
-        foreach ($barangays as $b) {
-            $ha = (float)($b['total_rice_ha'] ?? 0);
-            $eco = strtolower((string)($b['dominant_ecosystem'] ?? ''));
-            $dbTotalHa += $ha;
-            if (str_contains($eco, 'irrig')) {
-                $dbIrrHa += $ha;
-            } elseif (str_contains($eco, 'rainfed')) {
-                $dbRainHa += $ha;
-            }
+// ---------------------------------------------------------------------------
+// ONE-TIME FLASH DATA (Post/Redirect/Get): read once, then clear immediately
+// ---------------------------------------------------------------------------
+$allowedTabs = ['overview','inventory','distribution','traceability','feedback',
+                'farmers','reports','notifications','masterdata','users'];
+$allowedEcosystems = ['Irrigated', 'Rainfed-Lowland', 'Rainfed-Upland'];
+
+$flash_success        = $_SESSION['flash_success'] ?? '';
+$flash_error          = $_SESSION['flash_error'] ?? '';
+$last_release_receipt = $_SESSION['last_release_receipt'] ?? null;
+$active_tab           = $_SESSION['flash_tab'] ?? 'overview';
+unset(
+    $_SESSION['flash_success'],
+    $_SESSION['flash_error'],
+    $_SESSION['last_release_receipt'],
+    $_SESSION['flash_tab']
+);
+if (isset($_GET['tab']) && in_array($_GET['tab'], $allowedTabs, true)) {
+    $active_tab = $_GET['tab'];
+}
+if (!in_array($active_tab, $allowedTabs, true)) {
+    $active_tab = 'overview';
+}
+
+// ============================================================================
+// HANDLE POST ACTIONS (CRUD & WORKFLOWS ACROSS ALL ADMIN MODULES)
+// ============================================================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    verify_csrf();
+    $action = $_POST['action'];
+
+    // Fresh state for this request (the redirect below carries it to the next page load)
+    $flash_success        = '';
+    $flash_error          = '';
+    $last_release_receipt = null;
+
+    // Default tab to return to, per action (the individual handlers can still override it)
+    $tabMap = [
+        'add_user' => 'users', 'toggle_user_status' => 'users', 'reset_user_password' => 'users',
+        'update_barangay' => 'masterdata', 'add_variety' => 'masterdata', 'update_association' => 'masterdata',
+        'add_farmer' => 'farmers', 'update_farmer' => 'farmers', 'delete_farmer' => 'farmers',
+        'toggle_farmer_status' => 'farmers',
+        'add_seed_lot' => 'inventory', 'log_viability_test' => 'inventory', 'override_lot_status' => 'inventory',
+        'create_distribution' => 'distribution', 'add_feedback' => 'feedback',
+        'mark_notification_read' => 'notifications', 'run_viability_scan' => 'notifications',
+        'bulk_resolve_notifications' => 'notifications',
+        'cancel_distribution' => 'traceability', 'delete_feedback' => 'feedback',
+        'update_variety' => 'masterdata', 'delete_variety' => 'masterdata', 'update_user' => 'users',
+    ];
+    $active_tab = $_POST['active_tab'] ?? ($tabMap[$action] ?? 'overview');
+    if (!in_array($active_tab, $allowedTabs, true)) {
+        $active_tab = 'overview';
+    }
+
+    try {
+        // 1. USER & ACCESS MANAGEMENT
+        if ($action === 'add_user') {
+            $uRole = (string)($_POST['role'] ?? '');
+            $uName = trim((string)($_POST['username'] ?? ''));
+            if (!in_array($uRole, ['admin', 'agriculturist', 'encoder'], true)) throw new Exception("Invalid system role.");
+            if ($uName === '' || trim((string)($_POST['full_name'] ?? '')) === '') throw new Exception("Full name and username are required.");
+            if (strlen((string)($_POST['password'] ?? '')) < 8) throw new Exception("Password must be at least 8 characters.");
+            $dupU = $pdo->prepare("SELECT 1 FROM users WHERE username = ? LIMIT 1");
+            $dupU->execute([$uName]);
+            if ($dupU->fetch()) throw new Exception("Username '{$uName}' is already taken.");
+            $hash = password_hash($_POST['password'], PASSWORD_BCRYPT);
+            $stmt = $pdo->prepare("INSERT INTO users (full_name, position, role, username, password_hash, contact_number, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)");
+            $stmt->execute([
+                trim($_POST['full_name']),
+                trim($_POST['position']),
+                $_POST['role'],
+                trim($_POST['username']),
+                $hash,
+                trim($_POST['contact_number'])
+            ]);
+            $flash_success = "Staff account created.";
+        } elseif ($action === 'toggle_user_status') {
+            $stmt = $pdo->prepare("UPDATE users SET is_active = IF(is_active = 1, 0, 1) WHERE id = ? AND id != ?");
+            $stmt->execute([(int)$_POST['user_id'], (int)$_SESSION['user_id']]);
+            $flash_success = "Account status updated.";
+        } elseif ($action === 'reset_user_password') {
+            if (strlen((string)($_POST['new_password'] ?? '')) < 8) throw new Exception("New password must be at least 8 characters.");
+            $hash = password_hash($_POST['new_password'], PASSWORD_BCRYPT);
+            $stmt = $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?");
+            $stmt->execute([$hash, (int)$_POST['user_id']]);
+            $flash_success = "Password reset successfully.";
         }
-        if ($dbTotalHa > 0) {
-            $stats['total_rice_ha'] = round($dbTotalHa, 2);
-            $stats['irrigated_ha']  = round($dbIrrHa, 2);
-            $stats['rainfed_ha']    = round($dbRainHa, 2);
-            $stats['brgy_count']    = count($barangays);
+
+        // 2. MASTER DATA & REFERENCE CONFIGURATION
+        elseif ($action === 'update_barangay') {
+            $irr = (float)$_POST['irrigated_ha'];
+            $low = (float)$_POST['rainfed_lowland_ha'];
+            $upl = (float)$_POST['rainfed_upland_ha'];
+            if ($irr < 0 || $low < 0 || $upl < 0) throw new Exception("Hectares cannot be negative.");
+            $tot = $irr + $low + $upl;
+            $dom = 'None';
+            if ($tot > 0) {
+                if ($irr >= $low && $irr >= $upl) $dom = 'Irrigated';
+                elseif ($low >= $irr && $low >= $upl) $dom = 'Rainfed-Lowland';
+                else $dom = 'Rainfed-Upland';
+            }
+            $stmt = $pdo->prepare("UPDATE barangays SET irrigated_ha=?, rainfed_lowland_ha=?, rainfed_upland_ha=?, total_ha=?, dominant_ecosystem=? WHERE id=?");
+            $stmt->execute([$irr, $low, $upl, $tot, $dom, (int)$_POST['barangay_id']]);
+            $flash_success = "Barangay ecosystem data updated.";
+        } elseif ($action === 'add_variety') {
+            $vName = trim((string)($_POST['variety_name'] ?? ''));
+            if ($vName === '') throw new Exception("Variety name is required.");
+            if (!in_array($_POST['seed_type'] ?? '', ['Inbred', 'Hybrid'], true)) throw new Exception("Invalid seed type.");
+            if ((float)$_POST['bag_weight_kg'] <= 0 || (float)$_POST['unit_cost_php'] < 0) throw new Exception("Bag weight must be above 0 and cost cannot be negative.");
+            $dupV = $pdo->prepare("SELECT 1 FROM seed_varieties WHERE variety_name = ? LIMIT 1");
+            $dupV->execute([$vName]);
+            if ($dupV->fetch()) throw new Exception("Variety '{$vName}' already exists.");
+            $stmt = $pdo->prepare("INSERT INTO seed_varieties (variety_name, seed_type, bag_weight_kg, unit_cost_php, suitable_irrigated, suitable_rainfed_lowland, suitable_rainfed_upland, maturity_days, characteristics) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            $stmt->execute([
+                trim($_POST['variety_name']),
+                $_POST['seed_type'],
+                (float)$_POST['bag_weight_kg'],
+                (float)$_POST['unit_cost_php'],
+                isset($_POST['suitable_irrigated']) ? 1 : 0,
+                isset($_POST['suitable_rainfed_lowland']) ? 1 : 0,
+                isset($_POST['suitable_rainfed_upland']) ? 1 : 0,
+                trim($_POST['maturity_days']),
+                trim($_POST['characteristics'])
+            ]);
+            $flash_success = "Seed variety added.";
+        } elseif ($action === 'update_association') {
+            $stmt = $pdo->prepare("UPDATE associations SET president_name=?, registered_farmers_count=?, total_area_ha=? WHERE id=?");
+            $stmt->execute([
+                trim($_POST['president_name']),
+                (int)$_POST['registered_farmers_count'],
+                (float)$_POST['total_area_ha'],
+                (int)$_POST['association_id']
+            ]);
+            $flash_success = "Association record updated.";
+        }
+
+        // 3. RSBSA FARMER REGISTRY (FULL CRUD)
+        elseif ($action === 'add_farmer') {
+            $active_tab  = 'farmers';
+            $rsbsa       = strtoupper(trim((string)($_POST['rsbsa_number'] ?? '')));
+            $first_name  = trim((string)($_POST['first_name'] ?? ''));
+            $middle_name = trim((string)($_POST['middle_name'] ?? ''));
+            $last_name   = trim((string)($_POST['last_name'] ?? ''));
+            $brgy_id     = (int)($_POST['barangay_id'] ?? 0);
+            $assoc_id    = !empty($_POST['association_id']) ? (int)$_POST['association_id'] : null;
+            $area_ha     = (float)($_POST['farm_area_ha'] ?? 0);
+            $eco_type    = trim((string)($_POST['ecosystem_type'] ?? 'Irrigated'));
+            $contact     = trim((string)($_POST['contact_number'] ?? ''));
+
+            if ($rsbsa === '' || $first_name === '' || $last_name === '' || $brgy_id <= 0) {
+                throw new Exception("Please complete all required farmer fields (RSBSA number, name, and barangay).");
+            }
+            if (!in_array($eco_type, $allowedEcosystems, true)) {
+                throw new Exception("Invalid ecosystem type selected.");
+            }
+            if ($area_ha < 0) {
+                throw new Exception("Farm area cannot be negative.");
+            }
+
+            $chkStmt = $pdo->prepare("
+                SELECT id, CONCAT(last_name, ', ', first_name) AS existing_name, is_active
+                FROM farmers
+                WHERE rsbsa_number = ?
+                LIMIT 1
+            ");
+            $chkStmt->execute([$rsbsa]);
+            $existingFarmer = $chkStmt->fetch();
+
+            if ($existingFarmer) {
+                $statusLabel = ((int)$existingFarmer['is_active'] === 1) ? 'Active' : 'Inactive';
+                throw new Exception("RSBSA Number '{$rsbsa}' is already registered to {$existingFarmer['existing_name']} ({$statusLabel}). Please verify the RSBSA number or edit the existing farmer record.");
+            }
+
+            $stmt = $pdo->prepare("
+                INSERT INTO farmers
+                    (rsbsa_number, first_name, middle_name, last_name, barangay_id, association_id, farm_area_ha, ecosystem_type, contact_number)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([
+                $rsbsa, $first_name, $middle_name, $last_name,
+                $brgy_id, $assoc_id, $area_ha, $eco_type, $contact
+            ]);
+            $flash_success = "RSBSA farmer ({$rsbsa}) registered successfully.";
+        }
+
+        elseif ($action === 'update_farmer') {
+            $active_tab  = 'farmers';
+            $farmer_id   = (int)($_POST['farmer_id'] ?? 0);
+            $rsbsa       = strtoupper(trim((string)($_POST['rsbsa_number'] ?? '')));
+            $first_name  = trim((string)($_POST['first_name'] ?? ''));
+            $middle_name = trim((string)($_POST['middle_name'] ?? ''));
+            $last_name   = trim((string)($_POST['last_name'] ?? ''));
+            $brgy_id     = (int)($_POST['barangay_id'] ?? 0);
+            $assoc_id    = !empty($_POST['association_id']) ? (int)$_POST['association_id'] : null;
+            $area_ha     = (float)($_POST['farm_area_ha'] ?? 0);
+            $eco_type    = trim((string)($_POST['ecosystem_type'] ?? 'Irrigated'));
+            $contact     = trim((string)($_POST['contact_number'] ?? ''));
+
+            if ($farmer_id <= 0 || $rsbsa === '' || $first_name === '' || $last_name === '' || $brgy_id <= 0) {
+                throw new Exception("Please fill out all required farmer details before saving.");
+            }
+            if (!in_array($eco_type, $allowedEcosystems, true)) {
+                throw new Exception("Invalid ecosystem type selected.");
+            }
+            if ($area_ha < 0) {
+                throw new Exception("Farm area cannot be negative.");
+            }
+
+            $dupStmt = $pdo->prepare("SELECT id FROM farmers WHERE rsbsa_number = ? AND id != ? LIMIT 1");
+            $dupStmt->execute([$rsbsa, $farmer_id]);
+            if ($dupStmt->fetch()) {
+                throw new Exception("RSBSA Number '{$rsbsa}' is already used by another farmer record.");
+            }
+
+            $stmt = $pdo->prepare("
+                UPDATE farmers
+                SET rsbsa_number = ?, first_name = ?, middle_name = ?, last_name = ?,
+                    barangay_id = ?, association_id = ?, farm_area_ha = ?,
+                    ecosystem_type = ?, contact_number = ?
+                WHERE id = ?
+            ");
+            $stmt->execute([
+                $rsbsa, $first_name, $middle_name, $last_name,
+                $brgy_id, $assoc_id, $area_ha, $eco_type, $contact, $farmer_id
+            ]);
+            $flash_success = "Farmer record ({$rsbsa}) updated and saved.";
+        }
+
+        elseif ($action === 'toggle_farmer_status') {
+            $active_tab = 'farmers';
+            $farmer_id  = (int)($_POST['farmer_id'] ?? 0);
+            if ($farmer_id <= 0) {
+                throw new Exception("Invalid farmer selected.");
+            }
+            $stmt = $pdo->prepare("UPDATE farmers SET is_active = IF(is_active = 1, 0, 1) WHERE id = ?");
+            $stmt->execute([$farmer_id]);
+            $flash_success = "Farmer status updated.";
+        }
+
+        elseif ($action === 'delete_farmer') {
+            $active_tab = 'farmers';
+            $farmer_id  = (int)($_POST['farmer_id'] ?? 0);
+            if ($farmer_id <= 0) {
+                throw new Exception("Invalid farmer selected for deletion.");
+            }
+
+            $checkDist = $pdo->prepare("SELECT COUNT(*) FROM distributions WHERE farmer_id = ?");
+            $checkDist->execute([$farmer_id]);
+            if ((int)$checkDist->fetchColumn() > 0) {
+                throw new Exception("Cannot delete this farmer because they already have seed distribution history. Use Deactivate instead to keep the record for traceability.");
+            }
+
+            $stmt = $pdo->prepare("DELETE FROM farmers WHERE id = ?");
+            $stmt->execute([$farmer_id]);
+            $flash_success = "Farmer record deleted.";
+        }
+
+        // 4. SEED INVENTORY, LOT TRACEABILITY & VIABILITY CONTROL
+        elseif ($action === 'add_seed_lot') {
+            $varStmt = $pdo->prepare("SELECT bag_weight_kg, unit_cost_php, variety_name FROM seed_varieties WHERE id = ?");
+            $varStmt->execute([(int)$_POST['variety_id']]);
+            $var = $varStmt->fetch();
+            if (!$var) {
+                throw new Exception("Selected seed variety was not found.");
+            }
+
+            $dateRec  = (string)($_POST['date_received'] ?? '');
+            $lastTest = (string)($_POST['last_tested_date'] ?? '');
+            $lotNo    = strtoupper(trim((string)($_POST['lot_number'] ?? '')));
+            $bagsIn   = (int)($_POST['total_bags_received'] ?? 0);
+            $viabIn   = (float)($_POST['viability_percentage'] ?? -1);
+            if ($lotNo === '') throw new Exception("Lot number is required.");
+            if ($bagsIn <= 0) throw new Exception("Bags received must be at least 1.");
+            if ($viabIn < 0 || $viabIn > 100) throw new Exception("Viability must be between 0 and 100%.");
+            if (!strtotime($dateRec) || !strtotime($lastTest)) throw new Exception("Please provide valid dates.");
+            if (strtotime($lastTest) > strtotime('today')) throw new Exception("Last tested date cannot be in the future.");
+            $dupL = $pdo->prepare("SELECT 1 FROM seed_lots WHERE lot_number = ? LIMIT 1");
+            $dupL->execute([$lotNo]);
+            if ($dupL->fetch()) throw new Exception("Lot number {$lotNo} is already in inventory.");
+            $nextDue  = date('Y-m-d', strtotime($lastTest . ' +6 months'));
+            $viab     = (float)$_POST['viability_percentage'];
+            $status   = ($viab >= 85.0) ? 'Viable' : 'Quarantined';
+
+            $stmt = $pdo->prepare("INSERT INTO seed_lots (variety_id, lot_number, source_supplier, bag_weight_kg, unit_cost_php, total_bags_received, available_bags, date_received, last_tested_date, next_test_due_date, viability_percentage, viability_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            $stmt->execute([
+                (int)$_POST['variety_id'],
+                strtoupper(trim($_POST['lot_number'])),
+                trim($_POST['source_supplier']),
+                $var['bag_weight_kg'],
+                $var['unit_cost_php'],
+                (int)$_POST['total_bags_received'],
+                (int)$_POST['total_bags_received'],
+                $dateRec,
+                $lastTest,
+                $nextDue,
+                $viab,
+                $status
+            ]);
+            $flash_success = "Seed lot logged into inventory.";
+        } elseif ($action === 'log_viability_test') {
+            $lot_id     = (int)$_POST['seed_lot_id'];
+            $germ       = (float)$_POST['germination_rate'];
+            $test_date  = $_POST['test_date'];
+            if ($lot_id <= 0 || $germ < 0 || $germ > 100) throw new Exception("Select a lot and enter germination between 0 and 100%.");
+            if (!strtotime($test_date) || strtotime($test_date) > strtotime('today')) throw new Exception("Test date must be valid and not in the future.");
+            $chkLot = $pdo->prepare("SELECT 1 FROM seed_lots WHERE id = ?");
+            $chkLot->execute([$lot_id]);
+            if (!$chkLot->fetch()) throw new Exception("Seed lot not found.");
+            $next_test  = date('Y-m-d', strtotime($test_date . ' +6 months'));
+            $res_status = ($germ >= 85.0) ? 'Passed (>=85%)' : 'Failed (<85%)';
+            $lot_status = ($germ >= 85.0) ? 'Viable' : 'Quarantined';
+
+            $pdo->beginTransaction();
+            $stmt1 = $pdo->prepare("INSERT INTO viability_tests (seed_lot_id, test_date, germination_rate, result_status, tested_by, next_scheduled_test, notes) VALUES (?, ?, ?, ?, ?, ?, ?)");
+            $stmt1->execute([$lot_id, $test_date, $germ, $res_status, (int)$_SESSION['user_id'], $next_test, trim($_POST['notes'])]);
+
+            $stmt2 = $pdo->prepare("UPDATE seed_lots SET last_tested_date=?, next_test_due_date=?, viability_percentage=?, viability_status=? WHERE id=?");
+            $stmt2->execute([$test_date, $next_test, $germ, $lot_status, $lot_id]);
+
+            if ($germ < 85.0) {
+                $stmt3 = $pdo->prepare("INSERT INTO notifications (seed_lot_id, notification_type, title, message, due_date) VALUES (?, 'Low Viability Alert', ?, ?, ?)");
+                $stmt3->execute([$lot_id, "Quarantined Lot ID #{$lot_id}", "Germination rate fell to {$germ}% (<85%). Lot automatically quarantined.", $test_date]);
+            }
+            // A new test satisfies any open 'Viability Test Due' alert for this lot
+            $pdo->prepare("UPDATE notifications SET is_read = 1 WHERE seed_lot_id = ? AND notification_type = 'Viability Test Due' AND is_read = 0")->execute([$lot_id]);
+            $pdo->commit();
+            $flash_success = "Viability test recorded and lot status updated.";
+        } elseif ($action === 'override_lot_status') {
+            $newStatus = (string)($_POST['viability_status'] ?? '');
+            if (!in_array($newStatus, ['Viable', 'Needs Retesting', 'Quarantined', 'Expired'], true)) {
+                throw new Exception("Invalid lot status.");
+            }
+            $stmt = $pdo->prepare("UPDATE seed_lots SET viability_status = ? WHERE id = ?");
+            $stmt->execute([$newStatus, (int)$_POST['seed_lot_id']]);
+            $flash_success = "Seed lot status overridden.";
+        }
+
+        // 5. DISTRIBUTION MANAGEMENT
+        elseif ($action === 'create_distribution') {
+            $active_tab = 'distribution';
+            $farmer_id  = (int)($_POST['farmer_id'] ?? 0);
+            $lot_id     = (int)($_POST['seed_lot_id'] ?? 0);
+            $bags       = (int)($_POST['bags_released'] ?? 0);
+            $season     = trim((string)($_POST['cropping_season'] ?? 'Wet Season'));
+            $year       = (int)($_POST['cropping_year'] ?? date('Y'));
+            $dist_date  = trim((string)($_POST['date_distributed'] ?? date('Y-m-d')));
+
+            if ($farmer_id <= 0 || $lot_id <= 0) {
+                throw new Exception("Please select both a registered farmer and a viable seed lot.");
+            }
+
+            $fStmt = $pdo->prepare("
+                SELECT f.id, f.rsbsa_number, f.first_name, f.last_name, f.barangay_id,
+                       f.farm_area_ha, f.ecosystem_type, b.name AS barangay_name
+                FROM farmers f
+                JOIN barangays b ON f.barangay_id = b.id
+                WHERE f.id = ? AND f.is_active = 1
+            ");
+            $fStmt->execute([$farmer_id]);
+            $farmer = $fStmt->fetch();
+            if (!$farmer) {
+                throw new Exception("Selected farmer record was not found or is inactive.");
+            }
+
+            $lStmt = $pdo->prepare("
+                SELECT sl.id, sl.lot_number, sl.available_bags, sl.bag_weight_kg,
+                       sl.unit_cost_php, sl.viability_status, sl.viability_percentage,
+                       sl.next_test_due_date, sv.variety_name, sv.seed_type
+                FROM seed_lots sl
+                JOIN seed_varieties sv ON sl.variety_id = sv.id
+                WHERE sl.id = ?
+            ");
+            $lStmt->execute([$lot_id]);
+            $lot = $lStmt->fetch();
+
+            if (!$lot || $lot['viability_status'] !== 'Viable') {
+                throw new Exception("Selected seed lot is not marked Viable.");
+            }
+            if ($bags <= 0 || $bags > (int)$lot['available_bags']) {
+                throw new Exception("Invalid bag quantity. Available stock for {$lot['lot_number']}: {$lot['available_bags']} bag(s).");
+            }
+
+            if (!in_array($season, ['Wet Season', 'Dry Season'], true)) throw new Exception("Invalid cropping season.");
+            if ($year < 2000 || $year > (int)date('Y') + 1) throw new Exception("Invalid cropping year.");
+            if (!strtotime($dist_date) || $dist_date > date('Y-m-d')) throw new Exception("Distribution date must be valid and not in the future.");
+            if (!empty($lot['next_test_due_date']) && $lot['next_test_due_date'] < date('Y-m-d')) {
+                throw new Exception("Lot {$lot['lot_number']} is past its retest due date ({$lot['next_test_due_date']}). Log a new germination test before releasing.");
+            }
+            $total_wt   = $bags * (float)$lot['bag_weight_kg'];
+            $total_cost = $bags * (float)$lot['unit_cost_php'];
+            $dist_code  = 'DIST-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3))); // collision-safe
+
+            $pdo->beginTransaction();
+            $ins = $pdo->prepare("
+                INSERT INTO distributions
+                    (distribution_code, farmer_id, barangay_id, seed_lot_id, bags_released,
+                     total_weight_kg, total_financial_value_php, cropping_season, cropping_year,
+                     date_distributed, released_by, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Released')
+            ");
+            $ins->execute([
+                $dist_code,
+                $farmer_id,
+                (int)$farmer['barangay_id'],
+                $lot_id,
+                $bags,
+                $total_wt,
+                $total_cost,
+                $season,
+                $year,
+                $dist_date,
+                (int)$_SESSION['user_id']
+            ]);
+
+            $upd = $pdo->prepare("UPDATE seed_lots SET available_bags = available_bags - ? WHERE id = ? AND available_bags >= ?");
+            $upd->execute([$bags, $lot_id, $bags]);
+            if ($upd->rowCount() === 0) {
+                throw new Exception("Concurrent stock update detected. Please verify remaining bags and retry.");
+            }
+            $pdo->commit();
+
+            $last_release_receipt = [
+                'distribution_code' => $dist_code,
+                'date_distributed'  => $dist_date,
+                'cropping_season'   => $season,
+                'cropping_year'     => $year,
+                'farmer_name'       => $farmer['last_name'] . ', ' . $farmer['first_name'],
+                'rsbsa_number'      => $farmer['rsbsa_number'],
+                'barangay_name'     => $farmer['barangay_name'],
+                'ecosystem_type'    => $farmer['ecosystem_type'],
+                'farm_area_ha'      => (float)$farmer['farm_area_ha'],
+                'lot_number'        => $lot['lot_number'],
+                'variety_name'      => $lot['variety_name'],
+                'seed_type'         => $lot['seed_type'],
+                'viability_pct'     => (float)$lot['viability_percentage'],
+                'bags_released'     => $bags,
+                'bag_weight_kg'     => (float)$lot['bag_weight_kg'],
+                'total_weight_kg'   => $total_wt,
+                'unit_cost_php'     => (float)$lot['unit_cost_php'],
+                'total_value_php'   => $total_cost,
+                'released_by'       => $_SESSION['full_name'] ?? 'OMAg Staff',
+                'released_position' => $_SESSION['position'] ?? 'Municipal Agriculturist Office',
+            ];
+
+            $flash_success = "Distribution {$dist_code} recorded and deducted from {$lot['lot_number']}.";
+        }
+
+        // 6. NOTIFICATIONS & TESTING ALERTS
+        elseif ($action === 'mark_notification_read') {
+            $notifId = (int)($_POST['notification_id'] ?? 0);
+            if ($notifId <= 0) {
+                throw new Exception("Invalid alert ID.");
+            }
+            $stmt = $pdo->prepare("UPDATE notifications SET is_read = 1 WHERE id = ?");
+            $stmt->execute([$notifId]);
+            $flash_success = "Alert marked as resolved.";
+        } elseif ($action === 'run_viability_scan') {
+            $dueLots = $pdo->query("
+                SELECT sl.id, sl.lot_number, sv.variety_name, sl.next_test_due_date
+                FROM seed_lots sl
+                JOIN seed_varieties sv ON sl.variety_id = sv.id
+                WHERE sl.available_bags > 0
+                  AND sl.next_test_due_date IS NOT NULL
+                  AND sl.next_test_due_date <= DATE_ADD(CURDATE(), INTERVAL 15 DAY)
+                  AND sl.viability_status IN ('Viable', 'Needs Retesting')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM notifications n
+                      WHERE n.seed_lot_id = sl.id
+                        AND n.notification_type = 'Viability Test Due'
+                        AND n.is_read = 0
+                  )
+            ")->fetchAll();
+
+            $pdo->beginTransaction();
+            $updLot = $pdo->prepare("UPDATE seed_lots SET viability_status = 'Needs Retesting' WHERE id = ?");
+            $insNotif = $pdo->prepare("
+                INSERT INTO notifications (seed_lot_id, notification_type, title, message, due_date)
+                VALUES (?, 'Viability Test Due', ?, ?, ?)
+            ");
+
+            $count = 0;
+            foreach ($dueLots as $dl) {
+                $updLot->execute([(int)$dl['id']]);
+                $insNotif->execute([
+                    (int)$dl['id'],
+                    "Retesting Due: {$dl['lot_number']}",
+                    "Lot {$dl['lot_number']} ({$dl['variety_name']}) requires Ragdoll germination testing (Due: {$dl['next_test_due_date']}).",
+                    $dl['next_test_due_date']
+                ]);
+                $count++;
+            }
+            $pdo->commit();
+            $flash_success = "Viability scan completed ({$count} new alert(s) generated).";
+        } elseif ($action === 'bulk_resolve_notifications') {
+            $ids = $_POST['notification_ids'] ?? [];
+            if (!is_array($ids) || empty($ids)) {
+                throw new Exception("Please select at least one alert to resolve.");
+            }
+            $cleanIds = array_values(array_unique(array_filter(
+                array_map('intval', $ids),
+                fn($id) => $id > 0
+            )));
+            if (empty($cleanIds)) {
+                throw new Exception("No valid alert IDs were selected.");
+            }
+
+            $placeholders = implode(',', array_fill(0, count($cleanIds), '?'));
+            $stmt = $pdo->prepare("UPDATE notifications SET is_read = 1 WHERE id IN ($placeholders) AND is_read = 0");
+            $stmt->execute($cleanIds);
+            $updated = $stmt->rowCount();
+            $flash_success = "{$updated} alert(s) marked as resolved.";
+        }
+
+        // 7. FARMER FEEDBACK & FIELD MONITORING
+        elseif ($action === 'add_feedback') {
+            $active_tab      = 'feedback';
+            $distribution_id = (int)($_POST['distribution_id'] ?? 0);
+            $germination     = trim((string)($_POST['field_germination_rating'] ?? 'Good'));
+            $pest_disease    = trim((string)($_POST['pest_disease_observed'] ?? 'None'));
+            $yield_raw       = trim((string)($_POST['harvest_yield_cavans'] ?? ''));
+            $yield_cavans    = ($yield_raw !== '') ? (float)$yield_raw : null;
+            $crop_stage      = trim((string)($_POST['crop_stage'] ?? 'Harvest'));
+            $obs_date        = trim((string)($_POST['observation_date'] ?? date('Y-m-d')));
+            $notes_raw       = trim((string)($_POST['feedback_notes'] ?? ''));
+
+            if ($distribution_id <= 0) {
+                throw new Exception("Please select a valid distribution reference.");
+            }
+            if ($pest_disease === '') {
+                $pest_disease = 'None';
+            }
+
+            $dStmt = $pdo->prepare("
+                SELECT d.id, d.status, d.distribution_code, d.farmer_id, sl.lot_number, b.name AS barangay_name
+                FROM distributions d
+                JOIN seed_lots sl ON d.seed_lot_id = sl.id
+                JOIN barangays b ON d.barangay_id = b.id
+                WHERE d.id = ?
+            ");
+            $dStmt->execute([$distribution_id]);
+            $dist = $dStmt->fetch();
+
+            if (!$dist) {
+                throw new Exception("Selected distribution record was not found.");
+            }
+
+            if (($dist['status'] ?? '') === 'Cancelled') throw new Exception("Cannot log feedback on a cancelled release.");
+            if (!in_array($germination, ['Excellent', 'Good', 'Fair', 'Poor'], true)) throw new Exception("Invalid germination rating.");
+            if (!in_array($crop_stage, ['Seedling', 'Vegetative', 'Reproductive', 'Ripening', 'Harvest'], true)) $crop_stage = 'Harvest';
+            if ($yield_cavans !== null && $yield_cavans < 0) throw new Exception("Yield cannot be negative.");
+            if (!strtotime($obs_date)) $obs_date = date('Y-m-d');
+            $hasPest      = (strtolower($pest_disease) !== 'none');
+            $isPoorGerm   = (strtolower($germination) === 'poor');
+            $needsReview  = ($isPoorGerm || $hasPest);
+            $metaPrefix   = "[{$crop_stage} | {$obs_date}]";
+            $finalNotes   = trim($metaPrefix . ($notes_raw !== '' ? " {$notes_raw}" : ''));
+
+            if ($needsReview && stripos($finalNotes, 'Flagged for agronomist') === false) {
+                $finalNotes .= " — Flagged for agronomist/technologist review";
+            }
+
+            $stmt = $pdo->prepare("
+                INSERT INTO farmer_feedbacks
+                    (distribution_id, farmer_id, field_germination_rating, pest_disease_observed, harvest_yield_cavans, feedback_notes)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([
+                $distribution_id,
+                (int)$dist['farmer_id'],
+                $germination,
+                $pest_disease,
+                $yield_cavans,
+                $finalNotes
+            ]);
+
+            if ($isPoorGerm) {
+                $pdo->prepare("INSERT INTO notifications (notification_type, title, message) VALUES ('Farmer Feedback Alert', 'Poor Germination Reported', ?)")
+                    ->execute(["Poor field germination on {$dist['distribution_code']} ({$dist['lot_number']} in {$dist['barangay_name']})."]);
+            } elseif ($hasPest) {
+                $pdo->prepare("INSERT INTO notifications (notification_type, title, message) VALUES ('Farmer Feedback Alert', 'Pest / Disease Observed', ?)")
+                    ->execute(["{$pest_disease} reported on {$dist['distribution_code']} ({$dist['lot_number']} in {$dist['barangay_name']})."]);
+            }
+
+            $flash_success = $needsReview
+                ? "Field monitoring feedback recorded and flagged for agronomist review."
+                : "Field monitoring feedback recorded.";
+        }
+
+        // 8. NEW: CANCEL RELEASE (returns bags to stock)
+        elseif ($action === 'cancel_distribution') {
+            $did = (int)($_POST['distribution_id'] ?? 0);
+            if ($did <= 0) throw new Exception("Invalid release selected.");
+            $pdo->beginTransaction();
+            $q = $pdo->prepare("SELECT id, distribution_code, seed_lot_id, bags_released, status FROM distributions WHERE id = ? FOR UPDATE");
+            $q->execute([$did]);
+            $row = $q->fetch();
+            if (!$row) throw new Exception("Release record not found.");
+            if ($row['status'] === 'Cancelled') throw new Exception("This release is already cancelled.");
+            $pdo->prepare("UPDATE distributions SET status = 'Cancelled' WHERE id = ?")->execute([$did]);
+            $pdo->prepare("UPDATE seed_lots SET available_bags = LEAST(total_bags_received, available_bags + ?) WHERE id = ?")
+                ->execute([(int)$row['bags_released'], (int)$row['seed_lot_id']]);
+            $pdo->commit();
+            $flash_success = "Release {$row['distribution_code']} cancelled; {$row['bags_released']} bag(s) returned to stock.";
+        }
+
+        elseif ($action === 'delete_feedback') {
+            $fid = (int)($_POST['feedback_id'] ?? 0);
+            if ($fid <= 0) throw new Exception("Invalid feedback record.");
+            $pdo->prepare("DELETE FROM farmer_feedbacks WHERE id = ?")->execute([$fid]);
+            $flash_success = "Feedback record deleted.";
+        }
+
+        elseif ($action === 'update_variety') {
+            $vid = (int)($_POST['variety_id'] ?? 0);
+            $vn  = trim((string)($_POST['variety_name'] ?? ''));
+            if ($vid <= 0 || $vn === '') throw new Exception("Variety name is required.");
+            if (!in_array($_POST['seed_type'] ?? '', ['Inbred', 'Hybrid'], true)) throw new Exception("Invalid seed type.");
+            if ((float)$_POST['bag_weight_kg'] <= 0 || (float)$_POST['unit_cost_php'] < 0) throw new Exception("Bag weight must be above 0 and cost cannot be negative.");
+            $dv = $pdo->prepare("SELECT 1 FROM seed_varieties WHERE variety_name = ? AND id != ? LIMIT 1");
+            $dv->execute([$vn, $vid]);
+            if ($dv->fetch()) throw new Exception("Another variety already uses the name '{$vn}'.");
+            $pdo->prepare("UPDATE seed_varieties SET variety_name=?, seed_type=?, bag_weight_kg=?, unit_cost_php=?, maturity_days=?, suitable_irrigated=?, suitable_rainfed_lowland=?, suitable_rainfed_upland=? WHERE id=?")
+                ->execute([$vn, $_POST['seed_type'], (float)$_POST['bag_weight_kg'], (float)$_POST['unit_cost_php'], trim((string)($_POST['maturity_days'] ?? '')),
+                           isset($_POST['suitable_irrigated']) ? 1 : 0, isset($_POST['suitable_rainfed_lowland']) ? 1 : 0, isset($_POST['suitable_rainfed_upland']) ? 1 : 0, $vid]);
+            $flash_success = "Variety updated. (Existing lots keep the price/weight they were received at.)";
+        }
+
+        elseif ($action === 'delete_variety') {
+            $vid = (int)($_POST['variety_id'] ?? 0);
+            $cv = $pdo->prepare("SELECT COUNT(*) FROM seed_lots WHERE variety_id = ?");
+            $cv->execute([$vid]);
+            if ((int)$cv->fetchColumn() > 0) throw new Exception("Cannot delete a variety that already has seed lots on record.");
+            $pdo->prepare("DELETE FROM seed_varieties WHERE id = ?")->execute([$vid]);
+            $flash_success = "Seed variety deleted.";
+        }
+
+        elseif ($action === 'update_user') {
+            $uid  = (int)($_POST['user_id'] ?? 0);
+            $role = (string)($_POST['role'] ?? '');
+            if (!in_array($role, ['admin', 'agriculturist', 'encoder'], true)) throw new Exception("Invalid system role.");
+            if (trim((string)($_POST['full_name'] ?? '')) === '') throw new Exception("Full name is required.");
+            if ($uid === (int)$_SESSION['user_id'] && $role !== 'admin') throw new Exception("You cannot remove your own admin role.");
+            $pdo->prepare("UPDATE users SET full_name=?, position=?, role=? WHERE id=?")
+                ->execute([trim($_POST['full_name']), trim((string)($_POST['position'] ?? '')), $role, $uid]);
+            $flash_success = "Staff account updated.";
+        }
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $flash_error = ($e instanceof PDOException)
+            ? 'A database error occurred. Please check your input and try again.'
+            : $e->getMessage();
+        if ($e instanceof PDOException) {
+            error_log('DB error in admin_dashboard: ' . $e->getMessage());
         }
     }
 
-    $batches = $pdo->query("
-        SELECT sb.id, sb.lot_number, sb.viability_status, sb.bags_remaining, vc.variety_code, vc.seed_class
-        FROM seed_batches sb
-        JOIN variety_catalog vc ON vc.id = sb.variety_id
-        ORDER BY sb.lot_number ASC
-    ")->fetchAll(PDO::FETCH_ASSOC);
-} catch (Throwable $e) {
-    error_log('Admin lookup fallback: ' . $e->getMessage());
+    // Post/Redirect/Get: store results, then redirect so a refresh can't re-submit the form
+    $_SESSION['flash_success']        = $flash_success;
+    $_SESSION['flash_error']          = $flash_error;
+    $_SESSION['last_release_receipt'] = $last_release_receipt;
+    $_SESSION['flash_tab']            = $active_tab;
+
+    header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?'));
+    exit;
 }
 
-$activeTabAfterPost = isset($_POST['change_password']) ? 'security' : 'overview';
+// ============================================================================
+// FETCH DATA FOR DASHBOARD KPIS, TABLES, RECOMMENDATION ENGINE & GIS MAP
+// ============================================================================
+$kpi_area       = $pdo->query("SELECT COALESCE(SUM(total_ha), 0) FROM barangays")->fetchColumn();
+$kpi_farmers    = $pdo->query("SELECT COUNT(*) FROM farmers WHERE is_active = 1")->fetchColumn();
+$kpi_assoc_frm  = $pdo->query("SELECT COALESCE(SUM(registered_farmers_count), 0) FROM associations")->fetchColumn();
+$kpi_avail_bags = $pdo->query("SELECT COALESCE(SUM(available_bags), 0) FROM seed_lots WHERE viability_status = 'Viable'")->fetchColumn();
+$kpi_stock_val  = $pdo->query("SELECT COALESCE(SUM(available_bags * unit_cost_php), 0) FROM seed_lots WHERE viability_status != 'Expired'")->fetchColumn();
+$kpi_dist_val   = $pdo->query("SELECT COALESCE(SUM(total_financial_value_php), 0) FROM distributions WHERE status != 'Cancelled'")->fetchColumn();
+$kpi_alerts     = $pdo->query("SELECT COUNT(*) FROM notifications WHERE is_read = 0")->fetchColumn();
+
+$users_list        = $pdo->query("SELECT * FROM users ORDER BY id ASC")->fetchAll();
+$barangays_list    = $pdo->query("SELECT * FROM barangays ORDER BY brgy_number ASC")->fetchAll();
+$clusters_list     = $pdo->query("SELECT * FROM clusters ORDER BY cluster_number ASC")->fetchAll();
+$associations_list = $pdo->query("
+    SELECT a.*, c.cluster_number, c.cluster_name
+    FROM associations a
+    JOIN clusters c ON a.cluster_id = c.id
+    ORDER BY c.cluster_number ASC, a.id ASC
+")->fetchAll();
+$varieties_list    = $pdo->query("SELECT * FROM seed_varieties ORDER BY seed_type ASC, id ASC")->fetchAll();
+$farmers_list      = $pdo->query("
+    SELECT f.*, b.name AS barangay_name, a.name AS association_name
+    FROM farmers f
+    JOIN barangays b ON f.barangay_id = b.id
+    LEFT JOIN associations a ON f.association_id = a.id
+    ORDER BY f.id DESC
+")->fetchAll();
+$active_farmers_list = array_values(array_filter($farmers_list, fn($f) => (int)$f['is_active'] === 1));
+$seed_lots_list    = $pdo->query("
+    SELECT sl.*, sv.variety_name, sv.seed_type
+    FROM seed_lots sl
+    JOIN seed_varieties sv ON sl.variety_id = sv.id
+    ORDER BY
+      CASE WHEN sl.viability_status = 'Viable' AND sl.available_bags > 0 THEN 0 ELSE 1 END ASC,
+      sl.next_test_due_date ASC,
+      sl.date_received ASC,
+      sl.id DESC
+")->fetchAll();
+$distributions_list = $pdo->query("
+    SELECT d.*, sl.lot_number, sv.variety_name, sv.seed_type, b.name AS barangay_name,
+           CONCAT(f.last_name, ', ', f.first_name) AS farmer_name, f.rsbsa_number
+    FROM distributions d
+    JOIN seed_lots sl ON d.seed_lot_id = sl.id
+    JOIN seed_varieties sv ON sl.variety_id = sv.id
+    JOIN barangays b ON d.barangay_id = b.id
+    JOIN farmers f ON d.farmer_id = f.id
+    ORDER BY d.id DESC
+")->fetchAll();
+$notifications_list = $pdo->query("
+    SELECT n.*,
+           sl.lot_number,
+           sl.viability_status,
+           sl.viability_percentage,
+           sl.available_bags,
+           sv.variety_name,
+           sv.seed_type
+    FROM notifications n
+    LEFT JOIN seed_lots sl ON n.seed_lot_id = sl.id
+    LEFT JOIN seed_varieties sv ON sl.variety_id = sv.id
+    ORDER BY n.is_read ASC,
+             CASE WHEN n.due_date IS NOT NULL AND n.due_date < CURDATE() THEN 0 ELSE 1 END ASC,
+             n.created_at DESC
+")->fetchAll();
+$feedbacks_list     = $pdo->query("
+    SELECT fb.*, d.distribution_code, sl.lot_number, sv.variety_name, b.name AS barangay_name,
+           CONCAT(f.last_name, ', ', f.first_name) AS farmer_name
+    FROM farmer_feedbacks fb
+    JOIN distributions d ON fb.distribution_id = d.id
+    JOIN seed_lots sl ON d.seed_lot_id = sl.id
+    JOIN seed_varieties sv ON sl.variety_id = sv.id
+    JOIN farmers f ON fb.farmer_id = f.id
+    JOIN barangays b ON f.barangay_id = b.id
+    ORDER BY fb.submitted_at DESC
+")->fetchAll();
+// Report period filter (GET). Distribution figures exclude Cancelled releases.
+$rep_year   = (isset($_GET['rep_year']) && ctype_digit((string)$_GET['rep_year'])) ? (int)$_GET['rep_year'] : 0;
+$rep_season = in_array($_GET['rep_season'] ?? '', ['Wet Season', 'Dry Season'], true) ? $_GET['rep_season'] : '';
+
+function report_period_sql(int $year, string $season, array &$params): string {
+    $c = '';
+    if ($year > 0)      { $c .= ' AND d.cropping_year = ?';   $params[] = $year; }
+    if ($season !== '') { $c .= ' AND d.cropping_season = ?'; $params[] = $season; }
+    return $c;
+}
+function build_barangay_report(PDO $pdo, int $year, string $season): array {
+    $p = [];
+    $cond = report_period_sql($year, $season, $p);
+    $st = $pdo->prepare("
+        SELECT b.id, b.brgy_number, b.name AS barangay_name, b.irrigated_ha, b.rainfed_lowland_ha, b.rainfed_upland_ha,
+               b.total_ha, b.dominant_ecosystem,
+               COUNT(DISTINCT d.farmer_id)                    AS total_farmers_served,
+               COALESCE(SUM(d.bags_released), 0)              AS total_bags_distributed,
+               COALESCE(SUM(d.total_weight_kg), 0)            AS total_weight_kg,
+               COALESCE(SUM(d.total_financial_value_php), 0)  AS total_cost_php
+        FROM barangays b
+        LEFT JOIN distributions d ON d.barangay_id = b.id AND d.status <> 'Cancelled' $cond
+        GROUP BY b.id
+        ORDER BY b.brgy_number ASC");
+    $st->execute($p);
+    return $st->fetchAll();
+}
+$financial_report = build_barangay_report($pdo, 0, '');                    // all-time (map)
+$report_rows      = build_barangay_report($pdo, $rep_year, $rep_season);   // period-filtered (report)
+$rep_years        = $pdo->query("SELECT DISTINCT cropping_year FROM distributions ORDER BY cropping_year DESC")->fetchAll(PDO::FETCH_COLUMN);
+
+$vp = [];
+$vcond = report_period_sql($rep_year, $rep_season, $vp);
+$vst = $pdo->prepare("
+    SELECT sv.variety_name, sv.seed_type, COUNT(DISTINCT d.farmer_id) AS farmers, SUM(d.bags_released) AS bags,
+           SUM(d.total_weight_kg) AS wt, SUM(d.total_financial_value_php) AS val
+    FROM distributions d
+    JOIN seed_lots sl ON d.seed_lot_id = sl.id
+    JOIN seed_varieties sv ON sl.variety_id = sv.id
+    WHERE d.status <> 'Cancelled' $vcond
+    GROUP BY sv.id ORDER BY bags DESC");
+$vst->execute($vp);
+$rep_variety   = $vst->fetchAll();
+$rep_inventory = $pdo->query("SELECT viability_status, COUNT(*) AS lots, COALESCE(SUM(available_bags),0) AS bags, COALESCE(SUM(available_bags * unit_cost_php),0) AS val FROM seed_lots GROUP BY viability_status")->fetchAll();
+
+// Municipal ecosystem totals (computed, no longer hard-coded)
+$eco_irr = $eco_low = $eco_upl = 0.0;
+foreach ($barangays_list as $bb) {
+    $eco_irr += (float)$bb['irrigated_ha']; $eco_low += (float)$bb['rainfed_lowland_ha']; $eco_upl += (float)$bb['rainfed_upland_ha'];
+}
+$eco_total = $eco_irr + $eco_low + $eco_upl;
+$pct = fn($v) => $eco_total > 0 ? round($v / $eco_total * 100, 1) : 0;
+$viability_logs     = $pdo->query("
+    SELECT vt.*, sl.lot_number, sv.variety_name, u.full_name AS tester_name
+    FROM viability_tests vt
+    JOIN seed_lots sl ON vt.seed_lot_id = sl.id
+    JOIN seed_varieties sv ON sl.variety_id = sv.id
+    JOIN users u ON vt.tested_by = u.id
+    ORDER BY vt.test_date DESC, vt.id DESC
+")->fetchAll();
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Municipal Agriculturist Command — OMAg Labo</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <title>Admin Console | OMAg Labo — Palay Seed System</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
-          },
-        },
-      },
-    };
-  </script>
+  <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="labo_gis_map.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
-    .tabular-nums { font-variant-numeric: tabular-nums; }
-    .admin-sidebar {
-      background-color: #052e26;
-      background-image:
-        radial-gradient(circle at 15% 10%, rgba(16, 185, 129, 0.16), transparent 45%),
-        linear-gradient(180deg, #06382e 0%, #04231d 100%);
+    body {
+      font-family: 'Inter', sans-serif;
+      font-variant-numeric: tabular-nums;
     }
-    .report-official-header { display: none; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; animation: fadeIn 0.16s ease-out; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .nav-btn {
+      color: #d1fae5;
+      border-left: 3px solid transparent;
+    }
+    .nav-btn:hover {
+      background-color: rgba(255, 255, 255, 0.07);
+      color: #ffffff;
+    }
+    .nav-btn.active {
+      background-color: rgba(16, 185, 129, 0.16);
+      color: #ffffff;
+      border-left-color: #fbbf24;
+      font-weight: 600;
+    }
+    .nav-btn.active i {
+      color: #fbbf24;
+    }
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.28); border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.45); }
+    @page { size: A4 landscape; margin: 10mm; }
     @media print {
-      body * { visibility: hidden !important; }
-      body.printing-report .report-printable,
-      body.printing-report .report-printable * { visibility: visible !important; }
-      body.printing-report .report-printable {
-        position: absolute !important;
-        left: 0 !important;
-        top: 0 !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        margin: 0 !important;
-        padding: 16px !important;
-        background: #ffffff !important;
-        box-shadow: none !important;
-        border: none !important;
-      }
-      body.printing-report .report-printable .report-official-header {
-        display: block !important;
-      }
-      body.printing-report .report-printable .no-print {
-        display: none !important;
-      }
-      body.printing-report .report-printable .print-card {
-        box-shadow: none !important;
-        border: 1px solid #cbd5e1 !important;
-        break-inside: avoid;
-      }
-      body.printing-report .report-printable table {
-        page-break-inside: auto;
-      }
-      body.printing-report .report-printable tr {
-        page-break-inside: avoid;
-        page-break-after: auto;
-      }
+      .no-print { display: none !important; }
+      #officialReportSheet { border: 0 !important; box-shadow: none !important; }
+      #officialReportSheet table { font-size: 9px; }
+      #officialReportSheet tr { page-break-inside: avoid; }
+      thead { display: table-header-group; }
+      tfoot { display: table-footer-group; }
+      .print-full { margin-left: 0 !important; width: 100% !important; }
+      body { background: #ffffff !important; }
     }
   </style>
 </head>
-<body class="bg-[#f1f5f9] text-slate-800 antialiased selection:bg-emerald-800 selection:text-white">
-  <!-- Mobile Sidebar Backdrop -->
-  <div id="sidebar-backdrop" onclick="toggleSidebar(false)" class="fixed inset-0 bg-slate-950/55 z-30 hidden lg:hidden no-print"></div>
+<body class="bg-[#f4f7f5] text-slate-800 antialiased selection:bg-emerald-100 selection:text-emerald-900">
 
-  <div class="min-h-screen flex">
-    <!-- Left Sidebar -->
-    <aside id="sidebar" class="fixed lg:sticky lg:top-0 lg:h-screen inset-y-0 left-0 z-40 w-64 admin-sidebar text-emerald-50 flex flex-col justify-between transform -translate-x-full lg:translate-x-0 transition-transform duration-150 border-r border-emerald-950/80 overflow-y-auto no-print">
-      <div>
-        <!-- Brand Header -->
-        <div class="px-5 py-4 border-b border-white/10 flex items-center justify-between">
-          <div class="flex items-center gap-3 min-w-0">
-            <div class="w-10 h-10 rounded-full bg-white p-0.5 shadow-md ring-2 ring-emerald-400/30 flex items-center justify-center shrink-0 overflow-hidden">
-              <img
-                src="omag_logo.png"
-                alt="OMAg Labo"
-                class="w-full h-full object-cover rounded-full"
-                onerror="this.classList.add('hidden'); this.nextElementSibling.classList.remove('hidden');"
-              />
-              <span class="hidden text-emerald-950 font-extrabold text-xs">OL</span>
-            </div>
-            <div class="min-w-0">
-              <div class="text-sm font-extrabold tracking-tight text-white truncate">OMAg Labo</div>
-              <div class="text-[11px] text-emerald-200/75 truncate">Camarines Norte &bull; Palay</div>
-            </div>
+<!-- Mobile Sidebar Backdrop -->
+<div id="sidebarBackdrop" onclick="toggleMobileSidebar(false)" class="no-print fixed inset-0 z-30 hidden bg-slate-950/50 backdrop-blur-[1px] lg:hidden"></div>
+
+<div class="min-h-screen flex">
+
+  <!-- SIDEBAR NAVIGATION -->
+  <aside id="sidebar" class="no-print w-64 bg-[#052e23] text-emerald-100 flex flex-col shrink-0 fixed inset-y-0 left-0 z-40 -translate-x-full lg:translate-x-0 transition-transform duration-200 border-r border-emerald-900/80 shadow-xl">
+    <!-- Brand Header -->
+    <div class="px-4 py-4 border-b border-emerald-900/90 flex items-center justify-between bg-[#04241b]">
+      <div class="flex items-center gap-3 min-w-0">
+        <?= logo_slot($OMAG_LOGO, 'OMAg logo', 'w-10 h-10', 'OMAg') ?>
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <p class="text-xs font-bold uppercase tracking-wider text-white truncate">OMAg Labo</p>
+            <span class="px-1.5 py-0.5 text-[9px] font-bold uppercase rounded bg-amber-400/20 text-amber-300 border border-amber-400/30">Admin</span>
           </div>
-          <button type="button" onclick="toggleSidebar(false)" class="lg:hidden text-emerald-200 hover:text-white text-sm px-2 py-1 cursor-pointer" aria-label="Close sidebar">
-            &#10005;
-          </button>
+          <p class="text-[11px] text-emerald-300/75 truncate">Seed Traceability System</p>
         </div>
+      </div>
+      <button type="button" onclick="toggleMobileSidebar(false)" class="lg:hidden p-1.5 rounded-lg text-emerald-300 hover:bg-white/10">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
 
-        <!-- Role Pill -->
-        <div class="px-5 py-3.5 bg-white/[0.04] border-b border-white/10">
-          <div class="text-[10px] font-bold uppercase tracking-[0.14em] text-amber-300/90">Active Workspace</div>
-          <div class="text-xs font-bold text-white mt-1 truncate"><?= htmlspecialchars($currentTitle) ?></div>
-          <div class="inline-flex items-center gap-1.5 mt-1.5 text-[10px] font-mono bg-emerald-950/90 text-emerald-200 border border-emerald-700/50 px-2 py-0.5 rounded-md">
-            <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-            <?= htmlspecialchars($currentRole) ?>
+    <!-- Navigation Links -->
+    <nav class="flex-1 overflow-y-auto py-3.5 px-2.5 space-y-0.5 text-[13px]">
+      <button onclick="switchTab('overview', this)" class="nav-btn active w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="layout-dashboard" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Overview &amp; GIS Map</span>
+      </button>
+
+      <div class="pt-3.5 pb-1 px-3 text-[10px] font-semibold uppercase tracking-widest text-emerald-400/65">Seed Operations</div>
+
+      <button onclick="switchTab('inventory', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="package-check" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Inventory &amp; Viability</span>
+      </button>
+
+      <button onclick="switchTab('distribution', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="git-branch" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Recommendation &amp; Release</span>
+      </button>
+
+      <button onclick="switchTab('traceability', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="qr-code" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Lot Traceability</span>
+      </button>
+
+      <button onclick="switchTab('feedback', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="message-square-plus" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Farmer Feedback</span>
+      </button>
+
+      <div class="pt-3.5 pb-1 px-3 text-[10px] font-semibold uppercase tracking-widest text-emerald-400/65">Registry &amp; Reports</div>
+
+      <button onclick="switchTab('farmers', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="users" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">RSBSA Farmers</span>
+      </button>
+
+      <button onclick="switchTab('reports', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="file-spreadsheet" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Financial &amp; Status Reports</span>
+      </button>
+
+      <button onclick="switchTab('notifications', this)" class="nav-btn w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <span class="flex items-center gap-2.5 min-w-0">
+          <i data-lucide="bell-ring" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+          <span class="truncate">Testing Alerts</span>
+        </span>
+        <?php if ($kpi_alerts > 0): ?>
+          <span class="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-400 text-emerald-950 shrink-0"><?= (int)$kpi_alerts ?></span>
+        <?php endif; ?>
+      </button>
+
+      <div class="pt-3.5 pb-1 px-3 text-[10px] font-semibold uppercase tracking-widest text-emerald-400/65">Administration</div>
+
+      <button onclick="switchTab('masterdata', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="database" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">Master Data Config</span>
+      </button>
+
+      <button onclick="switchTab('users', this)" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium transition cursor-pointer">
+        <i data-lucide="shield-check" class="w-4 h-4 shrink-0 text-emerald-300/80"></i>
+        <span class="truncate">User &amp; Access Control</span>
+      </button>
+    </nav>
+
+    <!-- Sidebar User Footer -->
+    <div class="p-3.5 border-t border-emerald-900/90 bg-[#04241b]">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-8 h-8 rounded-full bg-emerald-800/90 border border-emerald-700/70 flex items-center justify-center text-xs font-bold text-amber-300 shrink-0">
+            <?= strtoupper(substr((string)$_SESSION['full_name'], 0, 1)) ?>
           </div>
-        </div>
-
-        <!-- In-Place Navigation -->
-        <nav class="p-3 space-y-1 text-[13px]" aria-label="Dashboard sections">
-          <button type="button" data-tab="overview" onclick="switchTab('overview')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
-            <span class="truncate">Executive Overview</span>
-          </button>
-          <button type="button" data-tab="financials" onclick="switchTab('financials')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-            <span class="truncate">Financial &amp; Stock Ledger</span>
-          </button>
-          <button type="button" data-tab="clusters" onclick="switchTab('clusters')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"/></svg>
-            <span class="truncate">DA RFO 5 Clusters</span>
-          </button>
-          <button type="button" data-tab="audit" onclick="switchTab('audit')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
-            <span class="truncate">Quarantine &amp; Audit Log</span>
-          </button>
-          <button type="button" data-tab="feedback" onclick="switchTab('feedback')" class="nav-btn w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <span class="flex items-center gap-2.5 min-w-0">
-              <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5.882V19.24a1.76 1.76 0 01-3.417.592l-2.147-6.15M18 13a3 3 0 100-6M5.436 13.683A4.001 4.001 0 017 6h1.832c4.1 0 7.625-1.234 9.168-3v14c-1.543-1.766-5.067-3-9.168-3H7a3.988 3.988 0 01-1.564-.317z"/></svg>
-              <span class="truncate">Barangay Feedback</span>
-            </span>
-            <span id="nav-feedback-count" class="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-400/20 text-amber-200 tabular-nums">0</span>
-          </button>
-          <button type="button" data-tab="status" onclick="switchTab('status')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
-            <span class="truncate">Status Reports</span>
-          </button>
-          <button type="button" data-tab="governance" onclick="switchTab('governance')" class="nav-btn w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <span class="flex items-center gap-2.5"><span>&#9878;&#65039;</span><span>Governance &amp; Escalations</span></span>
-            <span id="gov-attention-badge" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-200 tabular-nums">0</span>
-          </button>
-          <button type="button" data-tab="gis" onclick="switchTab('gis')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7"/></svg>
-            <span class="truncate">GIS &amp; Ecosystems</span>
-          </button>
-          <button type="button" data-tab="trace" onclick="switchTab('trace')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
-            <span class="truncate">Batch &amp; RSBSA Trace</span>
-          </button>
-          <button type="button" data-tab="master-data" onclick="switchTab('master-data')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"/></svg>
-            <span class="truncate">Master Data &amp; Catalog</span>
-          </button>
-          <button type="button" data-tab="security" onclick="switchTab('security')" class="nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition cursor-pointer">
-            <svg class="w-4 h-4 shrink-0 opacity-85" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
-            <span class="truncate">Account Security</span>
-          </button>
-        </nav>
-      </div>
-
-      <!-- Sidebar Footer Info -->
-      <div class="px-5 pt-3.5 pb-5 border-t border-white/10 bg-black/20 text-[11px] text-emerald-200/80 space-y-1 leading-relaxed tabular-nums">
-        <div class="font-bold text-amber-300/95">Endorsement Ref: Apr 3, 2025</div>
-        <div>7 Clusters &bull; 13 Assns &bull; 1,212 Farmers</div>
-        <div class="text-emerald-300/75">1,398.8524 ha &bull; DA RFO 5</div>
-      </div>
-    </aside>
-
-    <!-- Main Content Column -->
-    <div class="flex-1 flex flex-col min-w-0">
-      <!-- Top Utility Bar -->
-      <header class="sticky top-0 z-20 bg-white/95 backdrop-blur-xs border-b border-slate-200/90 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 no-print">
-        <div class="flex items-center gap-3 min-w-0">
-          <button type="button" onclick="toggleSidebar(true)" class="lg:hidden p-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-sm cursor-pointer" aria-label="Open sidebar">
-            &#9776;
-          </button>
           <div class="min-w-0">
-            <h1 id="page-heading" class="text-base sm:text-xl font-extrabold text-slate-900 tracking-tight leading-tight truncate">
-              Executive Overview
-            </h1>
-            <p class="text-xs text-slate-500 truncate">
-              Signed in as <span class="font-semibold text-slate-700"><?= htmlspecialchars($currentName) ?></span> &bull; OMAg Labo, Camarines Norte
+            <p class="text-xs font-semibold text-white truncate"><?= htmlspecialchars($_SESSION['full_name']) ?></p>
+            <p class="text-[11px] text-emerald-300/75 truncate"><?= htmlspecialchars($_SESSION['position']) ?></p>
+          </div>
+        </div>
+        <a href="login.php?action=logout"
+           data-logout-url="login.php?action=logout"
+           title="Sign Out"
+           class="js-logout-trigger p-2 rounded-lg text-emerald-300 hover:text-white hover:bg-red-500/20 hover:text-red-200 transition shrink-0">
+          <i data-lucide="log-out" class="w-4 h-4"></i>
+        </a>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="print-full flex-1 lg:ml-64 min-w-0 flex flex-col">
+
+    <!-- STICKY TOP BAR -->
+    <header class="no-print sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/90 px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <button type="button" onclick="toggleMobileSidebar(true)" aria-label="Open menu" class="lg:hidden p-2 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50">
+          <i data-lucide="menu" class="w-4 h-4"></i>
+        </button>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h1 id="pageTitle" class="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate">Executive Overview &amp; GIS Map</h1>
+            <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200/80">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              <?= htmlspecialchars(strtoupper((string)($_SESSION['role'] ?? 'admin'))) ?>
+            </span>
+          </div>
+          <p class="text-xs text-slate-500 truncate">Municipality of Labo, Camarines Norte &bull; Office of the Municipal Agriculturist</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        <form method="POST" class="inline">
+          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+          <input type="hidden" name="action" value="run_viability_scan">
+          <button type="submit" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white hover:bg-slate-50 hover:border-slate-400 text-slate-700 shadow-2xs transition cursor-pointer">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5 text-emerald-700"></i>
+            <span class="hidden sm:inline">Scan Viability Due</span>
+            <span class="sm:hidden">Scan</span>
+          </button>
+        </form>
+
+        <button type="button" onclick="switchTab('notifications', document.querySelectorAll('.nav-btn')[7])" title="View Testing Alerts" class="relative p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition cursor-pointer">
+          <i data-lucide="bell" class="w-4 h-4"></i>
+          <?php if ($kpi_alerts > 0): ?>
+            <span class="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-[10px] font-bold text-slate-950 flex items-center justify-center shadow-xs"><?= (int)$kpi_alerts ?></span>
+          <?php endif; ?>
+        </button>
+      </div>
+    </header>
+
+    <div class="p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-6 flex-1">
+
+      <!-- FLASH MESSAGES -->
+      <?php if ($flash_success): ?>
+        <div class="no-print p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm flex items-center justify-between gap-3 shadow-2xs">
+          <span class="flex items-center gap-2.5 font-medium">
+            <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600 shrink-0"></i>
+            <?= htmlspecialchars($flash_success) ?>
+          </span>
+          <button type="button" onclick="this.parentElement.remove()" class="text-emerald-700 hover:text-emerald-950 text-xs font-semibold px-2 py-1 rounded hover:bg-emerald-100/70 transition cursor-pointer">Dismiss</button>
+        </div>
+      <?php endif; ?>
+      <?php if ($flash_error): ?>
+        <div class="no-print p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-900 text-sm flex items-center justify-between gap-3 shadow-2xs">
+          <span class="flex items-center gap-2.5 font-medium">
+            <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0"></i>
+            <?= htmlspecialchars($flash_error) ?>
+          </span>
+          <button type="button" onclick="this.parentElement.remove()" class="text-red-700 hover:text-red-950 text-xs font-semibold px-2 py-1 rounded hover:bg-red-100/70 transition cursor-pointer">Dismiss</button>
+        </div>
+      <?php endif; ?>
+
+      <!-- =====================================================================
+           TAB 1: OVERVIEW & 52-BARANGAY GIS MAP
+      ====================================================================== -->
+      <section id="tab-overview" class="tab-panel active space-y-6">
+        <!-- KPI Cards -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div class="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-sm transition border-t-4 border-t-emerald-600">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Total Rice Area</span>
+              <span class="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center border border-emerald-100">
+                <i data-lucide="map" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p class="text-2xl sm:text-[26px] font-bold text-slate-900 mt-2.5 tracking-tight">
+              <?= number_format((float)$kpi_area, 2) ?> <span class="text-sm font-medium text-slate-500">ha</span>
+            </p>
+            <p class="text-xs text-slate-500 mt-1.5 flex items-center gap-1">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              Across <?= count($barangays_list) ?> Barangays of Labo
+            </p>
+          </div>
+
+          <div class="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-sm transition border-t-4 border-t-amber-500">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Viable Seed Stock</span>
+              <span class="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center border border-amber-100">
+                <i data-lucide="package" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p class="text-2xl sm:text-[26px] font-bold text-slate-900 mt-2.5 tracking-tight">
+              <?= number_format((int)$kpi_avail_bags) ?> <span class="text-sm font-medium text-slate-500">bags</span>
+            </p>
+            <p class="text-xs text-slate-500 mt-1.5">
+              Stock Value: <span class="font-semibold text-slate-700">₱<?= number_format((float)$kpi_stock_val, 2) ?></span>
+            </p>
+          </div>
+
+          <div class="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-sm transition border-t-4 border-t-sky-600">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Distributed Value</span>
+              <span class="w-9 h-9 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center border border-sky-100">
+                <i data-lucide="banknote" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p class="text-2xl sm:text-[26px] font-bold text-slate-900 mt-2.5 tracking-tight">
+              ₱<?= number_format((float)$kpi_dist_val, 2) ?>
+            </p>
+            <p class="text-xs text-slate-500 mt-1.5 truncate">
+              <span class="font-semibold text-slate-700"><?= number_format((int)$kpi_assoc_frm) ?></span> Assoc. Farmers &bull; <span class="font-semibold text-slate-700"><?= number_format((int)$kpi_farmers) ?></span> RSBSA
+            </p>
+          </div>
+
+          <div class="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-sm transition border-t-4 border-t-rose-500">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Testing Alerts</span>
+              <span class="w-9 h-9 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center border border-rose-100">
+                <i data-lucide="bell-ring" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p class="text-2xl sm:text-[26px] font-bold text-slate-900 mt-2.5 tracking-tight">
+              <?= (int)$kpi_alerts ?>
+            </p>
+            <p class="text-xs text-slate-500 mt-1.5">
+              Pending viability / field actions
             </p>
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <!-- Cropping Season Filter -->
-          <div class="flex items-center gap-1.5 bg-slate-50 border border-slate-300 rounded-xl px-3 h-9">
-            <label for="season-filter" class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Season:</label>
-            <select id="season-filter" onchange="refreshAll(false)" class="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer">
-              <option value="All">All Seasons</option>
-              <option value="Wet Season">Wet Season</option>
-              <option value="Dry Season">Dry Season</option>
-            </select>
-          </div>
-
-          <button type="button" id="btn-refresh" onclick="refreshAll(true)" class="h-9 inline-flex items-center gap-1.5 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-            <span id="refresh-icon">&#8635;</span><span>Sync</span>
-          </button>
-
-          <span class="hidden sm:inline-block h-6 w-px bg-slate-200 mx-0.5"></span>
-
-          <button type="button" id="btn-scan" onclick="runAlertScan()" class="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-[#065f46] hover:bg-[#044e3a] text-xs font-bold text-white shadow-xs transition cursor-pointer">
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-            <span>Alert Scan</span>
-          </button>
-
-          <button type="button" onclick="toggleAlertsPanel()" id="alert-badge" class="h-9 px-3 rounded-full bg-amber-100/90 hover:bg-amber-200/80 border border-amber-300/80 text-amber-950 text-xs font-bold transition cursor-pointer tabular-nums">
-            Alerts: 0
-          </button>
-
-          <a href="logout.php" class="h-9 inline-flex items-center px-3.5 rounded-xl bg-slate-900 hover:bg-red-700 text-white text-xs font-bold transition">
-            Logout
-          </a>
-        </div>
-      </header>
-
-      <!-- Toast / Status Banner -->
-      <div id="status-banner" class="mx-4 sm:mx-6 mt-4 px-4 py-2.5 rounded-xl text-xs font-semibold border hidden no-print" role="status" aria-live="polite"></div>
-
-      <!-- Workspace Container -->
-      <main class="p-4 sm:p-6 pt-5 space-y-5 max-w-[1440px] w-full mx-auto">
-        <!-- Always-Visible Top KPI Strip -->
-        <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 tabular-nums no-print">
-          <div class="bg-white rounded-2xl border border-slate-200/90 border-l-4 border-l-emerald-700 p-5 shadow-xs hover:border-slate-300 transition">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-500">Municipal Rice Area</span>
-              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200/70"><?= (int)$stats['brgy_count'] ?> Brgys</span>
+        <!-- GIS Map & Ecosystem Chart -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden flex flex-col">
+            <div class="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-bold text-slate-900">Labo 52-Barangay Rice Ecosystem Map</h2>
+                <p class="text-xs text-slate-500 mt-0.5">Click any barangay marker to inspect irrigated/rainfed hectares and seed releases</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-3 text-xs font-medium text-slate-600 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200/70">
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-600"></span> Irrigated</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-amber-500"></span> Rainfed-Lowland</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-600"></span> Rainfed-Upland</span>
+              </div>
             </div>
-            <div class="text-2xl sm:text-[26px] font-extrabold text-slate-900 mt-2.5 tracking-tight"><?= number_format((float)$stats['total_rice_ha'], 2) ?> <span class="text-sm font-semibold text-slate-500">ha</span></div>
-            <div class="text-xs text-slate-500 mt-2">Irrigated: <strong class="text-slate-700"><?= number_format((float)$stats['irrigated_ha'], 2) ?></strong> &bull; Rainfed: <strong class="text-slate-700"><?= number_format((float)$stats['rainfed_ha'], 2) ?></strong></div>
+            <div id="laboMap" class="h-[420px] w-full z-10 flex-1"></div>
           </div>
 
-          <div class="bg-white rounded-2xl border border-slate-200/90 border-l-4 border-l-emerald-600 p-5 shadow-xs hover:border-slate-300 transition">
-            <div class="flex items-center justify-between gap-2">
-              <span id="kpi-disbursed-label" class="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-500">Disbursed Value (All)</span>
-              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200/70">Issued</span>
-            </div>
-            <div id="kpi-disbursed" class="text-2xl sm:text-[26px] font-extrabold text-emerald-700 mt-2.5 tracking-tight">&#8369;0.00</div>
-            <div class="text-xs text-slate-500 mt-2">Hybrid &#8369;5,000/15kg &bull; Inbred &#8369;1,280/20kg</div>
-          </div>
-
-          <div class="bg-white rounded-2xl border border-slate-200/90 border-l-4 border-l-blue-600 p-5 shadow-xs hover:border-slate-300 transition">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-500">Warehouse Stock Value</span>
-              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200/70">On Hand</span>
-            </div>
-            <div id="kpi-stock" class="text-2xl sm:text-[26px] font-extrabold text-blue-700 mt-2.5 tracking-tight">&#8369;0.00</div>
-            <div id="kpi-batch-count" class="text-xs text-slate-500 mt-2">0 seed lots monitored</div>
-          </div>
-
-          <div class="bg-white rounded-2xl border border-slate-200/90 border-l-4 border-l-amber-500 p-5 shadow-xs hover:border-slate-300 transition">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-500">Variance &amp; Retest Watch</span>
-              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80">Audit</span>
-            </div>
-            <div id="kpi-retests" class="text-2xl sm:text-[26px] font-extrabold text-amber-600 mt-2.5 tracking-tight">0</div>
-            <div id="kpi-variance-sub" class="text-xs text-slate-500 mt-2">0 cluster/override variances &bull; 0 retest/quarantine watch</div>
-          </div>
-        </section>
-
-        <!-- Quick Batch-to-Barangay Destination Tracer -->
-        <section class="bg-white rounded-2xl border border-slate-200/90 p-4 sm:p-5 shadow-xs space-y-3 no-print">
-          <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="lg:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 flex flex-col justify-between">
             <div>
-              <h2 class="text-sm font-extrabold text-slate-900 tracking-tight">Batch Destination Tracer</h2>
-              <p class="text-xs text-slate-500">Trace any seed lot across recipient barangays, bags issued, and covered rice area.</p>
+              <div class="flex items-center justify-between mb-1">
+                <h2 class="text-sm font-bold text-slate-900">Municipal Ecosystem Breakdown</h2>
+                <span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200/70"><?= number_format($eco_total, 2) ?> ha</span>
+              </div>
+              <p class="text-xs text-slate-500 mb-4">Distribution of rice land by water regime</p>
+              <div class="h-52 relative">
+                <canvas id="ecosystemChart"></canvas>
+              </div>
             </div>
-            <button type="button" onclick="clearQuickBatchTrace()" class="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer">
-              Clear
-            </button>
-          </div>
 
-          <form onsubmit="event.preventDefault(); traceBatchToBarangays();" class="flex flex-col sm:flex-row gap-2">
-            <div class="relative flex-1">
-              <svg class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
-              <input
-                id="quick-lot-trace-input"
-                type="text"
-                list="known-seed-lots"
-                placeholder="Select or type a lot number (e.g., LOT-2025-NSIC-RC222-01)..."
-                class="w-full h-10 border border-slate-300 focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 focus:outline-none rounded-xl pl-10 pr-3.5 text-xs sm:text-sm font-mono text-slate-800 transition"
-              />
-            </div>
-            <button type="submit" class="h-10 px-4 rounded-xl bg-[#065f46] hover:bg-[#044e3a] text-white text-xs font-bold transition cursor-pointer shrink-0">
-              Trace Barangays
-            </button>
-          </form>
-
-          <?php if (!empty($batches)): ?>
-            <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
-              <span class="text-[11px] font-semibold text-slate-400 mr-1">Active Lots:</span>
-              <?php foreach (array_slice($batches, 0, 5) as $lotChip): ?>
-                <button
-                  type="button"
-                  onclick="quickTraceLotChip(<?= htmlspecialchars(json_encode((string)$lotChip['lot_number']), ENT_QUOTES) ?>)"
-                  class="text-[11px] font-mono font-semibold px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-900 border border-slate-200/80 hover:border-emerald-300 transition cursor-pointer"
-                >
-                  <?= htmlspecialchars((string)$lotChip['lot_number']) ?>
-                </button>
-              <?php endforeach; ?>
-            </div>
-          <?php endif; ?>
-
-          <div id="quick-batch-trace-result" class="hidden pt-1"></div>
-        </section>
-
-        <!-- Viability, Retest & Cluster Variance Alerts Panel -->
-        <section id="alerts-panel" class="bg-amber-50/90 border border-amber-300 rounded-2xl p-4 shadow-xs hidden no-print">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-            <h2 class="text-sm font-bold text-amber-950 flex items-center gap-2">
-              <svg class="w-4 h-4 text-amber-700 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
-              <span>Ecosystem, Cluster Variance &amp; Viability Alerts</span>
-            </h2>
-            <button type="button" onclick="document.getElementById('alerts-panel').classList.add('hidden')" class="text-xs font-semibold text-amber-900 hover:underline cursor-pointer">
-              Hide
-            </button>
-          </div>
-          <ul id="alerts-list" class="text-xs text-amber-950 space-y-1.5 list-disc pl-5"></ul>
-        </section>
-
-        <!-- TAB 1: EXECUTIVE OVERVIEW -->
-        <div id="panel-overview" class="tab-panel space-y-5">
-          <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div class="lg:col-span-7 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs flex flex-col justify-between">
+            <div class="mt-5 pt-4 border-t border-slate-100 space-y-3 text-xs">
               <div>
-                <div class="flex items-center justify-between gap-2 mb-4">
-                  <div>
-                    <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Disbursed vs. Remaining Stock Snapshot</h2>
-                    <p id="overview-season-note" class="text-xs text-slate-500 mt-0.5">Filtered by: All Seasons</p>
-                  </div>
-                  <button type="button" onclick="switchTab('financials')" class="text-xs font-bold text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer">
-                    Open Full Ledger &rarr;
-                  </button>
+                <div class="flex justify-between mb-1">
+                  <span class="font-medium text-slate-600 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-600"></span>Irrigated Area</span>
+                  <span class="font-bold text-slate-900"><?= number_format($eco_irr, 2) ?> ha <span class="text-emerald-700 font-semibold">(<?= $pct($eco_irr) ?>%)</span></span>
                 </div>
-                <div class="h-72 pb-2">
-                  <canvas id="overview-chart"></canvas>
+                <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div class="h-full bg-emerald-600 rounded-full" style="width: <?= $pct($eco_irr) ?>%"></div>
                 </div>
               </div>
-              <div class="pt-3 mt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
-                <span>Municipal Target Coverage: <strong class="text-slate-800"><?= number_format((float)$stats['total_rice_ha'], 2) ?> ha</strong> across <?= (int)$stats['brgy_count'] ?> barangays</span>
-                <button type="button" onclick="printSectionReport('financials')" class="font-semibold text-slate-700 hover:text-emerald-800 cursor-pointer">
-                  Print Valuation Summary &rarr;
-                </button>
+
+              <div>
+                <div class="flex justify-between mb-1">
+                  <span class="font-medium text-slate-600 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-sky-600"></span>Rainfed-Upland Area</span>
+                  <span class="font-bold text-slate-900"><?= number_format($eco_upl, 2) ?> ha <span class="text-sky-700 font-semibold">(<?= $pct($eco_upl) ?>%)</span></span>
+                </div>
+                <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div class="h-full bg-sky-600 rounded-full" style="width: <?= $pct($eco_upl) ?>%"></div>
+                </div>
+              </div>
+
+              <div>
+                <div class="flex justify-between mb-1">
+                  <span class="font-medium text-slate-600 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-500"></span>Rainfed-Lowland Area</span>
+                  <span class="font-bold text-slate-900"><?= number_format($eco_low, 2) ?> ha <span class="text-amber-700 font-semibold">(<?= $pct($eco_low) ?>%)</span></span>
+                </div>
+                <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div class="h-full bg-amber-500 rounded-full" style="width: <?= $pct($eco_low) ?>%"></div>
+                </div>
               </div>
             </div>
-
-            <!-- Actionable Priority & Governance Watch -->
-            <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs flex flex-col justify-between space-y-4">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Actionable Priority Queue</h2>
-                    <p class="text-xs text-slate-500 mt-0.5">Variances, retest lots, and field escalations needing oversight</p>
-                  </div>
-                  <button type="button" onclick="switchTab('status')" class="text-xs font-bold text-emerald-700 hover:underline cursor-pointer">
-                    All Reports &rarr;
-                  </button>
-                </div>
-
-                <div id="overview-priority-feed" class="space-y-2.5 max-h-64 overflow-y-auto pr-0.5 tabular-nums">
-                  <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-500">
-                    Loading priority items...
-                  </div>
-                </div>
-              </div>
-
-              <div class="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
-                <button type="button" onclick="switchTab('feedback')" class="px-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-emerald-600 hover:bg-emerald-50/50 text-left transition cursor-pointer">
-                  <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Field Reports</div>
-                  <div id="overview-feedback-summary" class="text-xs font-extrabold text-slate-900 mt-0.5">0 Logged</div>
-                </button>
-                <button type="button" onclick="switchTab('gis')" class="px-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-emerald-600 hover:bg-emerald-50/50 text-left transition cursor-pointer">
-                  <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">GIS &amp; Ecosystems</div>
-                  <div class="text-xs font-extrabold text-slate-900 mt-0.5"><?= (int)$stats['brgy_count'] ?> Barangays &rarr;</div>
-                </button>
-              </div>
-            </div>
-          </section>
+          </div>
         </div>
+      </section>
 
-        <!-- TAB: GOVERNANCE & ESCALATIONS -->
-        <div id="panel-governance" class="tab-panel hidden space-y-6">
-          <!-- 1. Field Feedback Triage & Resolution -->
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
+      <!-- =====================================================================
+           TAB 2: SEED INVENTORY, LOT TRACEABILITY & VIABILITY CONTROL
+      ====================================================================== -->
+      <section id="tab-inventory" class="tab-panel space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <!-- Receive Seed Lot Form -->
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs">
+            <h2 class="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+              <i data-lucide="package-plus" class="w-4 h-4 text-emerald-700"></i>
+              <span>Log Incoming Seed Lot</span>
+            </h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="add_seed_lot">
               <div>
-                <h2 class="text-base font-extrabold text-slate-900">1. Field Feedback Triage &amp; Resolution</h2>
-                <p class="text-xs text-slate-500">Assign technicians/inspectors, order formal field visits or retests, and close reports with mandatory resolution notes.</p>
-              </div>
-              <div class="flex flex-wrap gap-2 text-xs">
-                <select id="gov-fb-status" onchange="renderGovernanceFeedback()" class="h-9 border border-slate-300 rounded-xl px-2.5 bg-white font-semibold">
-                  <option value="ALL">All Statuses</option>
-                  <option value="Open">Open</option>
-                  <option value="Assigned">Assigned</option>
-                  <option value="Inspection Requested">Inspection Requested</option>
-                  <option value="Resolved / Closed">Resolved / Closed</option>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Palay Variety</label>
+                <select name="variety_id" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <?php foreach ($varieties_list as $v): ?>
+                    <option value="<?= (int)$v['id'] ?>"><?= htmlspecialchars($v['variety_name']) ?> (<?= htmlspecialchars($v['seed_type']) ?> - ₱<?= number_format((float)$v['unit_cost_php'], 0) ?>)</option>
+                  <?php endforeach; ?>
                 </select>
-                <select id="gov-fb-severity" onchange="renderGovernanceFeedback()" class="h-9 border border-slate-300 rounded-xl px-2.5 bg-white font-semibold">
-                  <option value="ALL">All Urgencies</option>
-                  <option value="Critical">Critical</option>
-                  <option value="High">High</option>
-                  <option value="Medium">Medium</option>
-                  <option value="Low">Low</option>
-                </select>
-                <input id="gov-fb-brgy" type="text" oninput="renderGovernanceFeedback()" placeholder="Filter barangay..." class="h-9 border border-slate-300 rounded-xl px-3 w-40" />
               </div>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase text-slate-600">
-                    <th class="py-2.5 px-3">Report &amp; Age</th>
-                    <th class="py-2.5 px-3">Barangay / Lot</th>
-                    <th class="py-2.5 px-3">Issue &amp; Urgency</th>
-                    <th class="py-2.5 px-3">Assignee</th>
-                    <th class="py-2.5 px-3">Governance Action</th>
-                  </tr>
-                </thead>
-                <tbody id="gov-fb-tbody" class="divide-y divide-slate-100"></tbody>
-              </table>
-            </div>
-          </section>
-
-          <!-- 2. Batch Quarantine / Retest Approvals -->
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 class="text-base font-extrabold text-slate-900">2. Batch Quarantine / Retest Approvals &amp; Lock Control</h2>
-                <p class="text-xs text-slate-500">BPI-NSQCS thresholds: Germination &ge; 85.0% and Moisture &le; 14.0%. Locked lots are blocked at database trigger level.</p>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Official Lot Number</label>
+                <input type="text" name="lot_number" required placeholder="e.g., LOT-S6003-2026-099" class="w-full px-3 py-2 border border-slate-300 rounded-lg uppercase bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
               </div>
-              <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input id="gov-batch-flagged-only" type="checkbox" checked onchange="renderGovernanceBatches()" class="rounded border-slate-300" />
-                Flagged Lots Only
-              </label>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase text-slate-600">
-                    <th class="py-2.5 px-3">Lot &amp; Variety</th>
-                    <th class="py-2.5 px-3">Lab Metrics vs. Threshold</th>
-                    <th class="py-2.5 px-3">Retest Due</th>
-                    <th class="py-2.5 px-3">Lock &amp; Status</th>
-                    <th class="py-2.5 px-3">Approval Decision</th>
-                  </tr>
-                </thead>
-                <tbody id="gov-batch-tbody" class="divide-y divide-slate-100"></tbody>
-              </table>
-            </div>
-          </section>
-
-          <!-- 3. Cluster Override & DA RFO 5 Allocation Review -->
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 class="text-base font-extrabold text-slate-900">3. Cluster Override &amp; DA RFO 5 Allocation Review</h2>
-                <p class="text-xs text-slate-500">Audit allocation overrides, inspect |variance| &ge; 15% clusters, and clear DA RFO 5 sign-off before exporting reports.</p>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Source / Supplier</label>
+                <input type="text" name="source_supplier" required value="DA-RFO V Bicol" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
               </div>
-              <div class="flex items-center gap-3">
-                <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input id="gov-cluster-highvar" type="checkbox" onchange="renderGovernanceClusters()" class="rounded border-slate-300" />
-                  High Variance (&ge;15%) Only
-                </label>
-                <a id="da-export-link" href="export_financial_pdf.php" target="_blank" class="h-9 inline-flex items-center px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">
-                  Export DA RFO 5 Report
-                </a>
-              </div>
-            </div>
-
-            <div id="da-signoff-warning" class="hidden rounded-xl bg-amber-50 border border-amber-300 px-4 py-2.5 text-xs font-semibold text-amber-900"></div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase text-slate-600">
-                    <th class="py-2.5 px-3">Cluster &amp; Season</th>
-                    <th class="py-2.5 px-3">Baseline vs. Current</th>
-                    <th class="py-2.5 px-3">Variance &amp; Overrides</th>
-                    <th class="py-2.5 px-3">Last Override / Reason</th>
-                    <th class="py-2.5 px-3">DA RFO 5 Review</th>
-                  </tr>
-                </thead>
-                <tbody id="gov-cluster-tbody" class="divide-y divide-slate-100"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 2: FINANCIAL & STOCK LEDGER (ISOLATED PRINTABLE REPORT) -->
-        <div id="panel-financials" class="tab-panel report-printable hidden space-y-5">
-          <div class="report-official-header border-b-2 border-slate-900 pb-3 mb-4">
-            <div class="flex items-start justify-between gap-4">
-              <div>
-                <div class="text-[11px] font-bold uppercase tracking-widest text-emerald-900">
-                  Republic of the Philippines &bull; Province of Camarines Norte &bull; Municipality of Labo
-                </div>
-                <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">
-                  Office of the Municipal Agriculturist &mdash; Seed Subsidy &amp; Stock Valuation Report
-                </h2>
-                <p id="print-fin-meta" class="text-xs text-slate-600 mt-1">
-                  Season Scope: All Seasons &bull; Prepared by: <?= htmlspecialchars($currentName) ?> (<?= htmlspecialchars($currentTitle) ?>)
-                </p>
-              </div>
-              <div id="print-fin-date" class="text-xs text-slate-600 text-right tabular-nums"></div>
-            </div>
-          </div>
-
-          <section class="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Total Disbursed Subsidy Value</span>
-                <span id="fin-disbursed-share" class="text-[11px] font-bold text-emerald-700">0.0%</span>
-              </div>
-              <div id="fin-summary-disbursed" class="text-xl font-extrabold text-emerald-700 mt-1">&#8369;0.00</div>
-              <div id="fin-summary-disbursed-bags" class="text-xs text-slate-500 mt-0.5">0 bags issued</div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2.5">
-                <div id="fin-disbursed-bar" class="h-full bg-emerald-600 rounded-full transition-all duration-300" style="width: 0%"></div>
-              </div>
-            </div>
-
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Remaining Warehouse Stock Value</span>
-                <span id="fin-stock-share" class="text-[11px] font-bold text-blue-700">0.0%</span>
-              </div>
-              <div id="fin-summary-stock" class="text-xl font-extrabold text-blue-700 mt-1">&#8369;0.00</div>
-              <div id="fin-summary-stock-bags" class="text-xs text-slate-500 mt-0.5">0 bags on hand</div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2.5">
-                <div id="fin-stock-bar" class="h-full bg-blue-600 rounded-full transition-all duration-300" style="width: 0%"></div>
-              </div>
-            </div>
-
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Combined Seed Program Valuation</span>
-                <span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">Gross</span>
-              </div>
-              <div id="fin-summary-total" class="text-xl font-extrabold text-slate-900 mt-1">&#8369;0.00</div>
-              <div id="fin-summary-total-bags" class="text-xs text-slate-500 mt-0.5">Disbursed + Warehouse On Hand</div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2.5 flex">
-                <div id="fin-combo-disb-seg" class="h-full bg-emerald-600 transition-all duration-300" style="width: 0%"></div>
-                <div id="fin-combo-stock-seg" class="h-full bg-blue-600 transition-all duration-300" style="width: 0%"></div>
-              </div>
-            </div>
-          </section>
-
-          <section class="grid grid-cols-1 xl:grid-cols-12 gap-5">
-            <div class="xl:col-span-7 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs flex flex-col justify-between print-card">
-              <div>
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
-                  <div>
-                    <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Financial Valuation: Disbursed vs. Remaining Stock (&#8369;)</h2>
-                    <p id="fin-season-note" class="text-xs text-slate-500 mt-0.5">Season scope: All Seasons</p>
-                  </div>
-                  <div class="flex flex-wrap items-center gap-2 no-print">
-                    <button type="button" onclick="exportFinancialCsv()" class="h-9 px-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-                      Export CSV
-                    </button>
-                    <button type="button" onclick="exportFinancialPdf()" class="h-9 px-3.5 rounded-xl bg-[#065f46] hover:bg-[#044e3a] text-white text-xs font-bold transition cursor-pointer">
-                      Export PDF
-                    </button>
-                    <button type="button" onclick="printSectionReport('financials')" class="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer">
-                      Print Report
-                    </button>
-                  </div>
-                </div>
-                <div class="h-72 pb-2">
-                  <canvas id="fin-chart"></canvas>
-                </div>
-              </div>
-              <div class="pt-3 mt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
-                <span>Hybrid vs. Inbred seed class valuation across active warehouse lots</span>
-                <span id="fin-at-risk-note" class="font-semibold text-amber-800">At-risk stock: &#8369;0.00</span>
-              </div>
-            </div>
-
-            <div class="xl:col-span-5 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs flex flex-col justify-between space-y-4 print-card">
-              <div class="space-y-3">
+              <div class="grid grid-cols-2 gap-3">
                 <div>
-                  <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Pricing &amp; Compliance Benchmarks</h2>
-                  <p class="text-xs text-slate-500 mt-0.5">Standard valuation and BPI-NSQCS rules enforced across OMAg Labo</p>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Bags Received</label>
+                  <input type="number" name="total_bags_received" min="1" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
                 </div>
-
-                <div class="space-y-2.5 text-xs tabular-nums">
-                  <div class="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200/80 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="font-bold text-emerald-950">Hybrid Palay Seeds (15 kg / bag)</div>
-                      <div id="fin-hybrid-split" class="text-[11px] text-emerald-800 mt-0.5">Disbursed: &#8369;0.00 &bull; Stock: &#8369;0.00</div>
-                    </div>
-                    <span class="font-extrabold text-emerald-900 shrink-0">&#8369;5,000/bag</span>
-                  </div>
-
-                  <div class="p-3 rounded-xl bg-sky-50/80 border border-sky-200/80 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="font-bold text-sky-950">Inbred Certified/Registered (20 kg / bag)</div>
-                      <div id="fin-inbred-split" class="text-[11px] text-sky-800 mt-0.5">Disbursed: &#8369;0.00 &bull; Stock: &#8369;0.00</div>
-                    </div>
-                    <span class="font-extrabold text-sky-900 shrink-0">&#8369;1,280/bag</span>
-                  </div>
-
-                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                    <div class="font-bold text-slate-900">BPI-NSQCS Quality Thresholds</div>
-                    <div class="text-slate-600 mt-0.5">Germination <strong>&ge; 85%</strong> and Moisture <strong>&le; 14.0%</strong>. Failing lots are auto-quarantined.</div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 tabular-nums">
-                <span>RSBSA Registry Baseline</span>
-                <strong class="text-slate-800">3,063 Farmers</strong>
-              </div>
-            </div>
-          </section>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-3.5 print-card">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="text-base font-extrabold text-slate-900 tracking-tight">Itemized Seed Lot Subsidy &amp; Stock Ledger</h3>
-                <p class="text-xs text-slate-500 mt-0.5">Per-lot breakdown of disbursed subsidy value and remaining warehouse inventory value</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 no-print">
-                <div class="inline-flex rounded-xl bg-slate-100 p-1 text-[11px] font-bold">
-                  <button type="button" data-fin-filter="all" onclick="setFinancialClassFilter('all')" class="fin-filter-btn px-2.5 py-1 rounded-lg bg-white text-slate-900 shadow-2xs cursor-pointer">All</button>
-                  <button type="button" data-fin-filter="hybrid" onclick="setFinancialClassFilter('hybrid')" class="fin-filter-btn px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 cursor-pointer">Hybrid</button>
-                  <button type="button" data-fin-filter="inbred" onclick="setFinancialClassFilter('inbred')" class="fin-filter-btn px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 cursor-pointer">Inbred</button>
-                  <button type="button" data-fin-filter="risk" onclick="setFinancialClassFilter('risk')" class="fin-filter-btn px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 cursor-pointer">Retest / Quarantine</button>
-                </div>
-                <input id="fin-lot-search" type="text" oninput="renderFinancialLedgerTable()" placeholder="Filter lot # or variety..." class="h-9 border border-slate-300 rounded-xl px-3 text-xs w-48" />
-              </div>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th class="py-2.5 px-3">Lot #</th>
-                    <th class="py-2.5 px-3">Variety &amp; Class</th>
-                    <th class="py-2.5 px-3 text-right">Unit Cost</th>
-                    <th class="py-2.5 px-3 text-right">Bags Issued</th>
-                    <th class="py-2.5 px-3 text-right">Disbursed (&#8369;)</th>
-                    <th class="py-2.5 px-3 text-right">Bags Left</th>
-                    <th class="py-2.5 px-3 text-right">Stock Value (&#8369;)</th>
-                    <th class="py-2.5 px-3">Viability</th>
-                  </tr>
-                </thead>
-                <tbody id="fin-ledger-tbody" class="divide-y divide-slate-100"></tbody>
-                <tfoot id="fin-ledger-tfoot" class="bg-slate-50 border-t-2 border-slate-300 font-extrabold text-slate-900"></tfoot>
-              </table>
-            </div>
-
-            <div class="report-official-header pt-8 mt-6 border-t border-slate-200 grid grid-cols-2 gap-8 text-xs text-slate-700">
-              <div>
-                <div class="font-semibold text-slate-500 uppercase text-[10px] tracking-wider">Prepared &amp; Verified By</div>
-                <div class="mt-8 border-t border-slate-400 pt-1 font-bold text-slate-900"><?= htmlspecialchars($currentName) ?></div>
-                <div><?= htmlspecialchars($currentTitle) ?>, OMAg Labo</div>
-              </div>
-              <div>
-                <div class="font-semibold text-slate-500 uppercase text-[10px] tracking-wider">Noted By</div>
-                <div class="mt-8 border-t border-slate-400 pt-1 font-bold text-slate-900">Municipal Accounting / Budget Office</div>
-                <div>LGU Labo, Camarines Norte</div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 3: DA RFO 5 CLUSTERS & VARIANCES -->
-        <div id="panel-clusters" class="tab-panel report-printable hidden space-y-5">
-          <div class="report-official-header border-b-2 border-slate-900 pb-3 mb-4">
-            <div class="text-[11px] font-bold uppercase tracking-widest text-emerald-900">
-              Republic of the Philippines &bull; Province of Camarines Norte &bull; Municipality of Labo
-            </div>
-            <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">
-              OMAg Labo &mdash; DA RFO 5 Endorsed Cluster Accomplishment &amp; Variance Report
-            </h2>
-            <p class="text-xs text-slate-600 mt-1">Endorsement Ref: April 3, 2025 &bull; Prepared by: <?= htmlspecialchars($currentName) ?></p>
-          </div>
-
-          <!-- Cluster Accomplishment Summary Strip -->
-          <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 tabular-nums">
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Endorsed Farmer Target</div>
-              <div id="cls-sum-target-farmers" class="text-xl font-extrabold text-slate-900 mt-1">1,212</div>
-              <div id="cls-sum-actual-farmers" class="text-xs text-slate-500 mt-0.5">0 served (0.0%)</div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2.5">
-                <div id="cls-farmer-bar" class="h-full bg-emerald-600 rounded-full transition-all duration-300" style="width: 0%"></div>
-              </div>
-            </div>
-
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Endorsed Area Target</div>
-              <div id="cls-sum-target-area" class="text-xl font-extrabold text-slate-900 mt-1">1,398.8524 <span class="text-xs font-semibold text-slate-500">ha</span></div>
-              <div id="cls-sum-actual-area" class="text-xs text-slate-500 mt-0.5">0.00 ha covered (0.0%)</div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2.5">
-                <div id="cls-area-bar" class="h-full bg-blue-600 rounded-full transition-all duration-300" style="width: 0%"></div>
-              </div>
-            </div>
-
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Remaining Accomplishment Gap</div>
-              <div id="cls-sum-gap-farmers" class="text-xl font-extrabold text-amber-700 mt-1">1,212 <span class="text-xs font-semibold text-slate-500">farmers</span></div>
-              <div id="cls-sum-gap-area" class="text-xs text-slate-500 mt-0.5">1,398.85 ha unserved</div>
-            </div>
-
-            <div class="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs print-card">
-              <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Variance &amp; Override Watch</div>
-              <div id="cls-sum-variances" class="text-xl font-extrabold text-amber-700 mt-1">0 <span class="text-xs font-semibold text-slate-500">clusters</span></div>
-              <div id="cls-sum-overrides" class="text-xs text-slate-500 mt-0.5">0 total overrides logged</div>
-            </div>
-          </section>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4 print-card">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900 tracking-tight">DA RFO 5 Endorsed Cluster Accomplishment &amp; Variance Report</h2>
-                <p class="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  Endorsed April 3, 2025 to Rodel P. Tornilla &bull; 7 Clusters &bull; 13 Associations &bull; 1,212 Farmers &bull; 1,398.8524 ha
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 no-print">
-                <div class="inline-flex rounded-xl bg-slate-100 p-1 text-[11px] font-bold">
-                  <button type="button" data-cls-pill="all" onclick="setClusterStatusPill('all')" class="cls-pill-btn px-2.5 py-1 rounded-lg bg-white text-slate-900 shadow-2xs cursor-pointer">All</button>
-                  <button type="button" data-cls-pill="variance" onclick="setClusterStatusPill('variance')" class="cls-pill-btn px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 cursor-pointer">Variance</button>
-                  <button type="button" data-cls-pill="ontrack" onclick="setClusterStatusPill('ontrack')" class="cls-pill-btn px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 cursor-pointer">On Track</button>
-                </div>
-                <label class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-xl cursor-pointer">
-                  <input id="variance-only-toggle" type="checkbox" onchange="syncClusterVarianceCheckbox()" class="rounded text-amber-600" />
-                  <span>Variance Only</span>
-                </label>
-                <input id="cluster-filter" type="text" oninput="renderClusterTable()" placeholder="Filter cluster or status..." class="h-9 border border-slate-300 rounded-xl px-3 text-xs w-44" />
-                <button type="button" onclick="exportClusterCsv()" class="h-9 px-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-                  Export CSV
-                </button>
-                <button type="button" onclick="printSectionReport('clusters')" class="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer">
-                  Print Report
-                </button>
-              </div>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-sm text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th class="py-2.5 px-3">Cluster &amp; Endorsement</th>
-                    <th class="py-2.5 px-3 text-right">Target Farmers</th>
-                    <th class="py-2.5 px-3 text-right">Target Area (ha)</th>
-                    <th class="py-2.5 px-3">Farmers Served &amp; Progress</th>
-                    <th class="py-2.5 px-3">Area Covered &amp; Progress</th>
-                    <th class="py-2.5 px-3 text-center">Overrides</th>
-                    <th class="py-2.5 px-3">Variance Status</th>
-                  </tr>
-                </thead>
-                <tbody id="cluster-tbody" class="divide-y divide-slate-100 text-xs sm:text-sm"></tbody>
-                <tfoot id="cluster-tfoot" class="bg-slate-50 border-t-2 border-slate-300 font-extrabold text-slate-900 text-xs"></tfoot>
-              </table>
-            </div>
-
-            <div class="report-official-header pt-8 mt-6 border-t border-slate-200 grid grid-cols-2 gap-8 text-xs text-slate-700">
-              <div>
-                <div class="font-semibold text-slate-500 uppercase text-[10px] tracking-wider">Prepared &amp; Submitted By</div>
-                <div class="mt-8 border-t border-slate-400 pt-1 font-bold text-slate-900"><?= htmlspecialchars($currentName) ?></div>
-                <div><?= htmlspecialchars($currentTitle) ?>, OMAg Labo</div>
-              </div>
-              <div>
-                <div class="font-semibold text-slate-500 uppercase text-[10px] tracking-wider">Endorsement Reference</div>
-                <div class="mt-8 border-t border-slate-400 pt-1 font-bold text-slate-900">DA RFO 5 Cluster Submission</div>
-                <div>Ref: April 3, 2025 &bull; Labo, Camarines Norte</div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 4: BATCH QUARANTINE & RELEASE AUDIT LOG -->
-        <div id="panel-audit" class="tab-panel report-printable hidden space-y-5">
-          <div class="report-official-header border-b-2 border-slate-900 pb-3 mb-4">
-            <div class="text-[11px] font-bold uppercase tracking-widest text-emerald-900">
-              Republic of the Philippines &bull; Province of Camarines Norte &bull; Municipality of Labo
-            </div>
-            <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">
-              OMAg Labo &mdash; Batch Quarantine &amp; Viability Audit Log
-            </h2>
-            <p class="text-xs text-slate-600 mt-1">Prepared by: <?= htmlspecialchars($currentName) ?></p>
-          </div>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs print-card">
-            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Batch Quarantine &amp; Release Audit Log</h2>
-                <p class="text-xs text-slate-500 mt-0.5">Accountability trail of seed viability evaluations, quarantine actions, and BPI-NSQCS readings</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 no-print">
-                <input id="audit-filter" type="text" oninput="renderAuditTable()" placeholder="Filter lot #, inspector, or status..." class="h-9 border border-slate-300 rounded-xl px-3 text-xs w-52" />
-                <button type="button" onclick="exportAuditCsv()" class="h-9 px-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-                  Export CSV
-                </button>
-                <button type="button" onclick="printSectionReport('audit')" class="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer">
-                  Print Audit Log
-                </button>
-              </div>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-sm text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th class="py-2.5 px-3">Date</th>
-                    <th class="py-2.5 px-3">Lot # / Variety</th>
-                    <th class="py-2.5 px-3">Germ %</th>
-                    <th class="py-2.5 px-3">Moist %</th>
-                    <th class="py-2.5 px-3">Action / Decision</th>
-                    <th class="py-2.5 px-3">Actor / Role</th>
-                    <th class="py-2.5 px-3">Current Lot State</th>
-                  </tr>
-                </thead>
-                <tbody id="audit-tbody" class="divide-y divide-slate-100 text-xs sm:text-sm"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 5: BARANGAY FIELD FEEDBACK OVERSIGHT -->
-        <div id="panel-feedback" class="tab-panel report-printable hidden space-y-5">
-          <div class="report-official-header border-b-2 border-slate-900 pb-3 mb-4">
-            <div class="text-[11px] font-bold uppercase tracking-widest text-emerald-900">
-              Republic of the Philippines &bull; Province of Camarines Norte &bull; Municipality of Labo
-            </div>
-            <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">
-              OMAg Labo &mdash; Barangay Germination &amp; Field Feedback Summary
-            </h2>
-            <p class="text-xs text-slate-600 mt-1">Prepared by: <?= htmlspecialchars($currentName) ?></p>
-          </div>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4 print-card">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Barangay Germination &amp; Field Feedback Escalations</h2>
-                <p class="text-xs text-slate-500 mt-0.5">Municipal visibility into emergence complaints, affected bags/hectares, and inspector retest actions</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 no-print">
-                <a href="barangay_feedback.php" target="_blank" rel="noopener noreferrer" class="h-9 inline-flex items-center px-3 rounded-xl border border-emerald-700/30 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-emerald-900 transition">
-                  Public Feedback Form &nearr;
-                </a>
-                <button type="button" onclick="loadStatusReport(true)" class="h-9 px-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-                  Sync Reports
-                </button>
-              </div>
-            </div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th class="py-2.5 px-3">Report Code</th>
-                    <th class="py-2.5 px-3">Barangay</th>
-                    <th class="py-2.5 px-3">Issue / Observation</th>
-                    <th class="py-2.5 px-3">Date</th>
-                    <th class="py-2.5 px-3">Status</th>
-                  </tr>
-                </thead>
-                <tbody id="admin-feedback-tbody" class="divide-y divide-slate-100">
-                  <tr><td colspan="5" class="py-5 text-center text-slate-400">Syncing field feedback reports...</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 6: CONSOLIDATED STATUS REPORTS -->
-        <div id="panel-status" class="tab-panel report-printable hidden space-y-5">
-          <div class="report-official-header border-b-2 border-slate-900 pb-3 mb-4">
-            <div class="text-[11px] font-bold uppercase tracking-widest text-emerald-900">
-              Republic of the Philippines &bull; Province of Camarines Norte &bull; Municipality of Labo
-            </div>
-            <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">
-              OMAg Labo &mdash; Consolidated Program, Lot &amp; Field Status Report
-            </h2>
-            <p class="text-xs text-slate-600 mt-1">Prepared by: <?= htmlspecialchars($currentName) ?></p>
-          </div>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-4 print-card">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Consolidated Status Report</h2>
-                <p class="text-xs text-slate-500 mt-0.5">Live status across DA RFO 5 clusters, seed batch viability, and barangay field reports</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 no-print">
-                <select id="status-report-filter" onchange="renderStatusReportView()" class="h-9 border border-slate-300 rounded-xl px-3 text-xs font-semibold text-slate-700 bg-white">
-                  <option value="all">All Status Items</option>
-                  <option value="variance">Cluster Variances Only</option>
-                  <option value="quarantine">Quarantine / Retest Lots</option>
-                  <option value="field">Field Feedback Reports</option>
-                </select>
-                <button type="button" onclick="loadStatusReport(true)" class="h-9 px-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-                  Refresh Status
-                </button>
-                <button type="button" onclick="printSectionReport('status')" class="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer">
-                  Print Status Report
-                </button>
-              </div>
-            </div>
-
-            <div id="status-report-summary" class="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums"></div>
-
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums">
-                <thead>
-                  <tr class="bg-slate-50 border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                    <th class="py-2.5 px-3">Category</th>
-                    <th class="py-2.5 px-3">Reference / Item</th>
-                    <th class="py-2.5 px-3">Details / Metrics</th>
-                    <th class="py-2.5 px-3">Status</th>
-                  </tr>
-                </thead>
-                <tbody id="status-report-tbody" class="divide-y divide-slate-100"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 7: GIS & ECOSYSTEMS -->
-        <div id="panel-gis" class="tab-panel hidden space-y-5">
-          <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs">
-              <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div>
-                  <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Labo Municipal GIS &amp; Seed Hub Map</h2>
-                  <p class="text-xs text-slate-500 mt-0.5 tabular-nums">Center coordinates: 14.1560&deg; N, 122.8310&deg; E &bull; All <?= (int)$stats['brgy_count'] ?> Barangays &bull; Labo, Camarines Norte</p>
-                </div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <select id="gis-eco-filter" onchange="applyGisFilters()" class="h-8 border border-slate-300 rounded-xl px-2.5 text-xs font-semibold text-slate-700 bg-white">
-                    <option value="All">All Ecosystems</option>
-                    <option value="Irrigated">Irrigated</option>
-                    <option value="Rainfed-Lowland">Rainfed-Lowland</option>
-                    <option value="Rainfed-Upland">Rainfed-Upland</option>
-                  </select>
-                  <input id="gis-brgy-search" type="text" oninput="applyGisFilters()" placeholder="Search barangay..." class="h-8 border border-slate-300 rounded-xl px-2.5 text-xs w-36" />
-                  <button type="button" onclick="resetMapView()" class="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer">
-                    Fit All
-                  </button>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Initial Viability (%)</label>
+                  <input type="number" step="0.01" min="0" max="100" name="viability_percentage" value="92.00" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
                 </div>
               </div>
-              <div id="labo-map" class="h-80 rounded-xl border border-slate-200 z-0"></div>
-            </div>
-
-            <div class="lg:col-span-4 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs flex flex-col justify-between space-y-3">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between">
-                  <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Ecosystem Variety Match</h2>
-                  <button type="button" onclick="resetRecommender()" class="text-xs font-bold text-emerald-700 hover:underline cursor-pointer">
-                    Reset
-                  </button>
-                </div>
-
+              <div class="grid grid-cols-2 gap-3">
                 <div>
-                  <label for="brgy-select" class="block text-xs font-semibold text-slate-600 mb-1">Barangay (<?= (int)$stats['brgy_count'] ?> Barangays)</label>
-                  <select id="brgy-select" onchange="loadRecommendations(true)" class="w-full h-10 border border-slate-300 rounded-xl px-3 text-xs sm:text-sm bg-white">
-                    <option value="">-- Select Barangay --</option>
-                    <?php foreach ($barangays as $brgy): ?>
-                      <option
-                        value="<?= (int)$brgy['id'] ?>"
-                        data-eco="<?= htmlspecialchars((string)($brgy['dominant_ecosystem'] ?? '')) ?>"
-                        data-ha="<?= htmlspecialchars((string)($brgy['total_rice_ha'] ?? '0')) ?>"
-                        data-lat="<?= htmlspecialchars((string)($brgy['center_lat'] ?? '')) ?>"
-                        data-lng="<?= htmlspecialchars((string)($brgy['center_lng'] ?? '')) ?>"
-                      >
-                        <?= htmlspecialchars($brgy['barangay_name']) ?>
-                      </option>
-                    <?php endforeach; ?>
-                  </select>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Date Received</label>
+                  <input type="date" name="date_received" value="<?= date('Y-m-d') ?>" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
                 </div>
-
                 <div>
-                  <label for="eco-select" class="block text-xs font-semibold text-slate-600 mb-1">Rice Ecosystem</label>
-                  <select id="eco-select" onchange="loadRecommendations(false)" class="w-full h-10 border border-slate-300 rounded-xl px-3 text-xs sm:text-sm bg-white">
-                    <option value="Irrigated">Irrigated (1,662.34 ha)</option>
-                    <option value="Rainfed-Lowland">Rainfed-Lowland (325.51 ha)</option>
-                    <option value="Rainfed-Upland">Rainfed-Upland (872.34 ha)</option>
-                  </select>
-                </div>
-
-                <div id="eco-brgy-info" class="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-200 hidden"></div>
-                <div id="eco-results" class="space-y-2 max-h-48 overflow-y-auto pr-1"></div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 8: BATCH & RSBSA TRACE -->
-        <div id="panel-trace" class="tab-panel hidden space-y-5">
-          <section id="area-batch-investigation-panel" class="bg-white rounded-2xl border border-slate-200/90 p-5 sm:p-6 shadow-xs space-y-5">
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
-                <div class="text-[11px] font-bold uppercase tracking-[0.14em] text-emerald-700">Oversight &amp; Traceback</div>
-                <h2 class="text-lg font-extrabold text-slate-900 tracking-tight">Area Seed Monitoring &amp; Batch Investigation</h2>
-                <p class="text-xs text-slate-500 mt-0.5">
-                  Inspect distributed varieties and lots per barangay, or trace a seed lot across affected barangays and non-germination feedback reports.
-                </p>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div class="rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4 space-y-3">
-                <label for="trace-barangay-select" class="block text-xs font-bold uppercase tracking-wider text-slate-700">
-                  1. Monitor Seeds by Barangay Area
-                </label>
-                <div class="flex flex-col sm:flex-row gap-2">
-                  <select
-                    id="trace-barangay-select"
-                    class="flex-1 h-10 rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-700/30"
-                  >
-                    <option value="">-- Select Barangay (<?= (int)$stats['brgy_count'] ?> in Labo) --</option>
-                    <?php foreach ($barangays as $brgy): ?>
-                      <option value="<?= (int)$brgy['id'] ?>"><?= htmlspecialchars($brgy['barangay_name']) ?></option>
-                    <?php endforeach; ?>
-                  </select>
-                  <button
-                    type="button"
-                    onclick="runAreaSeedTrace()"
-                    class="h-10 px-4 rounded-xl bg-[#065f46] hover:bg-[#044e3a] text-white text-xs font-bold transition cursor-pointer shrink-0"
-                  >
-                    Inspect Area
-                  </button>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Last Tested Date</label>
+                  <input type="date" name="last_tested_date" value="<?= date('Y-m-d') ?>" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
                 </div>
               </div>
-
-              <div class="rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4 space-y-3">
-                <label for="trace-lot-input" class="block text-xs font-bold uppercase tracking-wider text-slate-700">
-                  2. Trace Non-Germination by Seed Lot
-                </label>
-                <div class="flex flex-col sm:flex-row gap-2">
-                  <input
-                    id="trace-lot-input"
-                    type="text"
-                    list="known-seed-lots"
-                    placeholder="Select or type a lot number (e.g., LOT-2025-NK5017-02)..."
-                    class="flex-1 h-10 rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-700/30"
-                  />
-                  <datalist id="known-seed-lots">
-                    <?php foreach ($batches as $lotRow): ?>
-                      <option value="<?= htmlspecialchars($lotRow['lot_number']) ?>"></option>
-                    <?php endforeach; ?>
-                  </datalist>
-                  <button
-                    type="button"
-                    onclick="runBatchInvestigationTrace()"
-                    class="h-10 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer shrink-0"
-                  >
-                    Trace Batch
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div id="area-batch-trace-output" class="space-y-4">
-              <div class="rounded-2xl border border-dashed border-slate-300 p-5 text-xs text-slate-500 text-center">
-                Select a barangay to see which seed varieties and lots were distributed there, or enter a seed lot number to trace affected barangays and feedback reports.
-              </div>
-            </div>
-          </section>
-
-          <section class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900 tracking-tight">End-to-End Seed Traceability Lookup</h2>
-                <p class="text-xs text-slate-500 mt-0.5">Query by Lot Number, QR Token, Trace Code, RSBSA Number, or Farmer Surname</p>
-              </div>
-              <button type="button" onclick="clearTrace()" class="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer">
-                Clear
-              </button>
-            </div>
-
-            <form onsubmit="event.preventDefault(); runTrace();" class="flex gap-2">
-              <input id="trace-input" type="text" placeholder="Enter lot #, QR token, trace code, RSBSA ID, or surname..." class="flex-1 h-10 border border-slate-300 rounded-xl px-3.5 text-sm" />
-              <button type="submit" class="px-4 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer">
-                Search Trace
-              </button>
+              <button type="submit" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Save Seed Lot</button>
             </form>
+          </div>
 
-            <div id="trace-results" class="space-y-2 max-h-72 overflow-y-auto pt-1">
-              <p class="text-xs text-slate-400 italic">Enter a search query above to inspect seed distribution and lot lineage.</p>
+          <!-- Log Ragdoll Germination Test Form -->
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs">
+            <h2 class="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+              <i data-lucide="flask-conical" class="w-4 h-4 text-amber-600"></i>
+              <span>Record Viability / Germination Test</span>
+            </h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="log_viability_test">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Select Seed Lot</label>
+                <select name="seed_lot_id" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <?php foreach ($seed_lots_list as $sl): ?>
+                    <option value="<?= (int)$sl['id'] ?>"><?= htmlspecialchars($sl['lot_number']) ?> — <?= htmlspecialchars($sl['variety_name']) ?> (<?= htmlspecialchars($sl['viability_status']) ?>)</option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Test Date</label>
+                  <input type="date" name="test_date" value="<?= date('Y-m-d') ?>" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Germination (%)</label>
+                  <input type="number" step="0.01" min="0" max="100" name="germination_rate" required placeholder=">= 85% Pass" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Test Remarks</label>
+                <textarea name="notes" rows="3" placeholder="Ragdoll test result notes..." class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700"></textarea>
+              </div>
+              <button type="submit" class="w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Submit Test Result</button>
+            </form>
+          </div>
+
+          <!-- Recent Viability Test History -->
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col">
+            <h2 class="text-sm font-bold text-slate-900 mb-3 flex items-center gap-2">
+              <i data-lucide="history" class="w-4 h-4 text-slate-600"></i>
+              <span>Recent Viability Test Logs</span>
+            </h2>
+            <div class="flex-1 overflow-y-auto space-y-2.5 max-h-[340px] pr-1">
+              <?php if (empty($viability_logs)): ?>
+                <p class="text-xs text-slate-400 py-8 text-center">No retesting logs recorded yet.</p>
+              <?php else: foreach ($viability_logs as $vl): ?>
+                <div class="p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 text-xs space-y-1">
+                  <div class="flex justify-between font-bold text-slate-800">
+                    <span><?= htmlspecialchars($vl['lot_number']) ?></span>
+                    <span class="<?= str_contains($vl['result_status'], 'Passed') ? 'text-emerald-700' : 'text-red-600' ?>"><?= htmlspecialchars((string)$vl['germination_rate']) ?>%</span>
+                  </div>
+                  <p class="text-slate-600"><?= htmlspecialchars($vl['variety_name']) ?> &bull; <?= htmlspecialchars((string)$vl['test_date']) ?></p>
+                  <p class="text-slate-400">Tested by: <?= htmlspecialchars($vl['tester_name']) ?></p>
+                </div>
+              <?php endforeach; endif; ?>
             </div>
-          </section>
-        </div>
-
-        <!-- TAB 9: MASTER DATA & CATALOG -->
-        <div id="panel-master-data" class="tab-panel hidden space-y-5">
-          <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-            <iframe
-              id="master-data-frame"
-              data-src="admin_master_data.php?embed=1"
-              title="OMAg Labo Master Data &amp; Catalog Management"
-              class="w-full min-h-[82vh] border-0 block"
-              loading="lazy"
-            ></iframe>
           </div>
         </div>
 
-        <!-- TAB 10: ACCOUNT SECURITY -->
-        <div id="panel-security" class="tab-panel hidden space-y-5">
-          <section id="change-password-section" class="bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs max-w-md space-y-4">
+        <!-- Seed Lots Inventory & Admin Override Table -->
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h2 class="text-sm font-bold text-slate-900">Seed Lot Inventory &amp; Viability Control</h2>
+            <span class="text-xs font-medium text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200/70">Threshold: &ge;85% Viable</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                <tr>
+                  <th class="py-3 px-4">Lot Number</th>
+                  <th class="py-3 px-4">Variety</th>
+                  <th class="py-3 px-4">Available / Total</th>
+                  <th class="py-3 px-4">Unit Cost</th>
+                  <th class="py-3 px-4">Next Test Due</th>
+                  <th class="py-3 px-4">Viability</th>
+                  <th class="py-3 px-4">Status</th>
+                  <th class="py-3 px-4">Admin Override</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <?php foreach ($seed_lots_list as $sl):
+                  $badge = match($sl['viability_status']) {
+                    'Viable' => 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+                    'Needs Retesting' => 'bg-amber-100 text-amber-800 border border-amber-200',
+                    default => 'bg-red-100 text-red-800 border border-red-200'
+                  };
+                ?>
+                <tr class="hover:bg-slate-50/80 transition">
+                  <td class="py-3 px-4 font-bold text-slate-900"><?= htmlspecialchars($sl['lot_number']) ?></td>
+                  <td class="py-3 px-4"><?= htmlspecialchars($sl['variety_name']) ?> <span class="text-slate-400">(<?= htmlspecialchars($sl['seed_type']) ?>)</span></td>
+                  <td class="py-3 px-4 font-semibold"><?= (int)$sl['available_bags'] ?> / <?= (int)$sl['total_bags_received'] ?> bags</td>
+                  <td class="py-3 px-4">₱<?= number_format((float)$sl['unit_cost_php'], 2) ?></td>
+                  <td class="py-3 px-4"><?= htmlspecialchars((string)$sl['next_test_due_date']) ?></td>
+                  <td class="py-3 px-4 font-bold"><?= htmlspecialchars((string)$sl['viability_percentage']) ?>%</td>
+                  <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-full font-semibold <?= $badge ?>"><?= htmlspecialchars($sl['viability_status']) ?></span></td>
+                  <td class="py-3 px-4">
+                    <form method="POST" class="flex items-center gap-1.5">
+                      <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                      <input type="hidden" name="action" value="override_lot_status">
+                      <input type="hidden" name="seed_lot_id" value="<?= (int)$sl['id'] ?>">
+                      <select name="viability_status" class="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white">
+                        <option value="Viable" <?= $sl['viability_status']==='Viable'?'selected':'' ?>>Viable</option>
+                        <option value="Needs Retesting" <?= $sl['viability_status']==='Needs Retesting'?'selected':'' ?>>Needs Retesting</option>
+                        <option value="Quarantined" <?= $sl['viability_status']==='Quarantined'?'selected':'' ?>>Quarantined</option>
+                        <option value="Expired" <?= $sl['viability_status']==='Expired'?'selected':'' ?>>Expired</option>
+                      </select>
+                      <button type="submit" class="px-2.5 py-1 bg-slate-800 text-white font-medium rounded-lg hover:bg-slate-900 transition cursor-pointer">Set</button>
+                    </form>
+                  </td>
+                </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- =====================================================================
+           TAB 3: ECOSYSTEM-BASED RECOMMENDATION & DISTRIBUTION MANAGEMENT
+      ====================================================================== -->
+      <section id="tab-distribution" class="tab-panel space-y-6">
+        <?php
+          $defaultSeason = ((int)date('n') >= 5 && (int)date('n') <= 10) ? 'Wet Season' : 'Dry Season';
+          $viableLotsOnly = array_values(array_filter(
+              $seed_lots_list,
+              fn($sl) => $sl['viability_status'] === 'Viable' && (int)$sl['available_bags'] > 0
+          ));
+        ?>
+
+        <!-- OFFICIAL RELEASE ACKNOWLEDGMENT / RECEIPT SUMMARY (SHOWN RIGHT AFTER RELEASE) -->
+        <?php if ($last_release_receipt): ?>
+          <div id="releaseReceiptCard" class="bg-white rounded-2xl border-2 border-emerald-600 shadow-md overflow-hidden">
+            <div class="bg-[#052e23] text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5">
+                <span class="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center text-amber-300">
+                  <i data-lucide="receipt" class="w-4 h-4"></i>
+                </span>
+                <div>
+                  <p class="text-xs font-bold uppercase tracking-wider text-amber-300">Official Seed Release Acknowledgment Slip</p>
+                  <p class="text-[11px] text-emerald-200/85">OMAg Labo, Camarines Norte &bull; Reference: <strong><?= htmlspecialchars($last_release_receipt['distribution_code']) ?></strong></p>
+                </div>
+              </div>
+              <div class="no-print flex items-center gap-2">
+                <button type="button" onclick="printReleaseReceipt()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-emerald-950 text-xs font-bold transition cursor-pointer">
+                  <i data-lucide="printer" class="w-3.5 h-3.5"></i>
+                  <span>Print Release Slip</span>
+                </button>
+                <button type="button" onclick="document.getElementById('releaseReceiptCard').remove()" class="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium transition cursor-pointer">
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div class="p-5 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs bg-emerald-50/30">
+              <div class="bg-white p-3.5 rounded-xl border border-slate-200/80 space-y-1">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Beneficiary Farmer</p>
+                <p class="text-sm font-bold text-slate-900"><?= htmlspecialchars($last_release_receipt['farmer_name']) ?></p>
+                <p class="text-slate-600">RSBSA: <strong><?= htmlspecialchars($last_release_receipt['rsbsa_number']) ?></strong></p>
+                <p class="text-slate-600">Barangay: <strong><?= htmlspecialchars($last_release_receipt['barangay_name']) ?></strong> (<?= htmlspecialchars($last_release_receipt['ecosystem_type']) ?> &bull; <?= number_format($last_release_receipt['farm_area_ha'], 2) ?> ha)</p>
+              </div>
+
+              <div class="bg-white p-3.5 rounded-xl border border-slate-200/80 space-y-1">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Seed Lot &amp; Traceability</p>
+                <p class="text-sm font-bold text-emerald-800"><?= htmlspecialchars($last_release_receipt['lot_number']) ?></p>
+                <p class="text-slate-600">Variety: <strong><?= htmlspecialchars($last_release_receipt['variety_name']) ?></strong> (<?= htmlspecialchars($last_release_receipt['seed_type']) ?>)</p>
+                <p class="text-slate-600">Verified Viability: <strong><?= number_format($last_release_receipt['viability_pct'], 2) ?>%</strong> &bull; <?= htmlspecialchars($last_release_receipt['cropping_season']) ?> <?= (int)$last_release_receipt['cropping_year'] ?></p>
+              </div>
+
+              <div class="bg-white p-3.5 rounded-xl border border-slate-200/80 space-y-1">
+                <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Allocation &amp; Valuation</p>
+                <p class="text-sm font-bold text-slate-900"><?= (int)$last_release_receipt['bags_released'] ?> Bags (<?= number_format($last_release_receipt['total_weight_kg'], 2) ?> kg)</p>
+                <p class="text-slate-600">Subsidy Value: <strong class="text-emerald-800">₱<?= number_format($last_release_receipt['total_value_php'], 2) ?></strong></p>
+                <p class="text-slate-500">Released by: <?= htmlspecialchars($last_release_receipt['released_by']) ?> on <?= htmlspecialchars($last_release_receipt['date_distributed']) ?></p>
+              </div>
+            </div>
+          </div>
+        <?php endif; ?>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <!-- LEFT: SMART ECOSYSTEM RECOMMENDATION ENGINE -->
+          <div class="lg:col-span-5 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs space-y-4">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5">
+                <span class="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center border border-emerald-100">
+                  <i data-lucide="sparkles" class="w-4 h-4"></i>
+                </span>
+                <div>
+                  <h2 class="text-sm font-bold text-slate-900">Ecosystem Seed Recommendation Engine</h2>
+                  <p class="text-xs text-slate-500">Synced with farmer parcel &amp; barangay profile</p>
+                </div>
+              </div>
+              <span id="syncStatusPill" class="hidden px-2 py-0.5 text-[10px] font-bold uppercase rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Synced to Farmer
+              </span>
+            </div>
+
             <div>
-              <h2 class="text-base font-extrabold text-slate-900 tracking-tight">Change Admin Password</h2>
-              <p class="text-xs text-slate-500 mt-0.5">Update credentials for <strong><?= htmlspecialchars($currentName) ?></strong></p>
-            </div>
-
-            <?php if ($pwMessage !== ''): ?>
-              <div class="bg-emerald-50 text-emerald-800 text-xs font-semibold p-3 rounded-xl border border-emerald-200" role="alert">
-                <?= htmlspecialchars($pwMessage) ?>
-              </div>
-            <?php endif; ?>
-
-            <?php if ($pwError !== ''): ?>
-              <div class="bg-red-50 text-red-700 text-xs font-semibold p-3 rounded-xl border border-red-200" role="alert">
-                <?= htmlspecialchars($pwError) ?>
-              </div>
-            <?php endif; ?>
-
-            <form method="POST" action="admin_dashboard.php" class="space-y-3 text-sm" onsubmit="return validatePasswordForm()">
-              <input type="hidden" name="change_password" value="1" />
-              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>" />
-
-              <div>
-                <label for="current_password" class="block text-xs font-semibold text-slate-700 mb-1">Current Password</label>
-                <input id="current_password" type="password" name="current_password" required autocomplete="current-password" class="w-full h-10 border border-slate-300 rounded-xl px-3" />
-              </div>
-
-              <div>
-                <label for="new_password" class="block text-xs font-semibold text-slate-700 mb-1">New Password (min. 8 chars)</label>
-                <input id="new_password" type="password" name="new_password" minlength="8" required autocomplete="new-password" oninput="updatePasswordStrength()" class="w-full h-10 border border-slate-300 rounded-xl px-3" />
-                <div class="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
-                  <span>Password strength:</span>
-                  <span id="pw-strength-label" class="font-bold text-slate-600">Enter at least 8 chars</span>
-                </div>
-              </div>
-
-              <div>
-                <label for="confirm_password" class="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
-                <input id="confirm_password" type="password" name="confirm_password" minlength="8" required autocomplete="new-password" class="w-full h-10 border border-slate-300 rounded-xl px-3" />
-              </div>
-
-              <button type="submit" class="w-full h-10 bg-[#065f46] hover:bg-[#044e3a] text-white font-bold text-xs rounded-xl transition shadow-xs cursor-pointer">
-                Update Password
-              </button>
-            </form>
-          </section>
-        </div>
-      </main>
-    </div>
-  </div>
-
-  <script>
-    const INITIAL_TAB = <?= json_encode($activeTabAfterPost) ?>;
-    const CSRF_TOKEN  = <?= json_encode($_SESSION['csrf_token']) ?>;
-    const LABO_CENTER = [14.1560, 122.8310];
-    const ADMIN_BARANGAYS = <?= json_encode($barangays) ?>;
-
-    let overviewChart = null;
-    let finChart = null;
-    let activeFinancialClassFilter = 'all';
-    let activeClusterPill = 'all';
-    let isSyncing = false;
-    let govState = { staff: [], feedback: [], batches: [], clusters: [], batch_decisions: [], cluster_overrides: [], audit_logs: [] };
-
-    const gisController = new LaboGisMapController({
-      mapId: 'labo-map',
-      center: LABO_CENTER,
-      onSelectBarangay: (brgy) => {
-        const brgySel = document.getElementById('brgy-select');
-        if (brgySel) {
-          brgySel.value = String(brgy.id);
-          loadRecommendations(true);
-        }
-      },
-    });
-
-    let lastFinancialData = {
-      disbursed: 0,
-      stock: 0,
-      hybridDisbursed: 0,
-      inbredDisbursed: 0,
-      hybridStock: 0,
-      inbredStock: 0,
-      disbursedBags: 0,
-      stockBags: 0,
-      atRiskStockValue: 0,
-      lotRows: [],
-    };
-    let lastClusterRows = [];
-    let lastAuditRows = [];
-    let lastStatusReport = { summary: {}, clusters: [], batches: [], field_reports: [] };
-
-    const TAB_TITLES = {
-      overview: 'Executive Overview',
-      financials: 'Financial & Stock Ledger',
-      clusters: 'DA RFO 5 Clusters & Variances',
-      audit: 'Quarantine & Audit Log',
-      feedback: 'Barangay Field Feedback',
-      status: 'Consolidated Status Reports',
-      governance: 'Governance & Escalations',
-      gis: 'Labo GIS & Ecosystems',
-      trace: 'Batch & RSBSA Trace',
-      'master-data': 'Master Data & Catalog',
-      security: 'Account Security',
-    };
-
-    function updatePasswordStrength() {
-      const pw = document.getElementById('new_password')?.value || '';
-      const label = document.getElementById('pw-strength-label');
-      if (!label) return;
-      if (!pw.length) {
-        label.textContent = 'Enter at least 8 chars';
-        label.className = 'font-bold text-slate-600';
-        return;
-      }
-      let score = 0;
-      if (pw.length >= 8) score++;
-      if (pw.length >= 12) score++;
-      if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score++;
-      if (/[0-9]/.test(pw)) score++;
-      if (/[^A-Za-z0-9]/.test(pw)) score++;
-
-      if (score <= 2) {
-        label.textContent = 'Weak';
-        label.className = 'font-bold text-red-600';
-      } else if (score <= 3) {
-        label.textContent = 'Moderate';
-        label.className = 'font-bold text-amber-600';
-      } else {
-        label.textContent = 'Strong';
-        label.className = 'font-bold text-emerald-700';
-      }
-    }
-
-    function validatePasswordForm() {
-      const cur = document.getElementById('current_password')?.value || '';
-      const npw = document.getElementById('new_password')?.value || '';
-      const cpw = document.getElementById('confirm_password')?.value || '';
-      if (npw.length < 8) {
-        showBanner('New password must be at least 8 characters long.', 'error');
-        return false;
-      }
-      if (npw !== cpw) {
-        showBanner('New password and confirmation do not match.', 'error');
-        return false;
-      }
-      if (npw === cur) {
-        showBanner('New password must be different from your current password.', 'error');
-        return false;
-      }
-      return true;
-    }
-
-    function toggleSidebar(show) {
-      const sidebar = document.getElementById('sidebar');
-      const backdrop = document.getElementById('sidebar-backdrop');
-      if (!sidebar || !backdrop) return;
-      if (show) {
-        sidebar.classList.remove('-translate-x-full');
-        backdrop.classList.remove('hidden');
-      } else {
-        sidebar.classList.add('-translate-x-full');
-        backdrop.classList.add('hidden');
-      }
-    }
-
-    function switchTab(tabName) {
-      const target = TAB_TITLES[tabName] ? tabName : 'overview';
-      document.querySelectorAll('.tab-panel').forEach((panel) => panel.classList.add('hidden'));
-      const activePanel = document.getElementById(`panel-${target}`);
-      if (activePanel) activePanel.classList.remove('hidden');
-
-      document.querySelectorAll('.nav-btn').forEach((btn) => {
-        const btnTab = btn.getAttribute('data-tab');
-        const isCurrent = btnTab === target;
-        const hasBadge = btnTab === 'feedback' || btnTab === 'governance';
-        btn.className = `nav-btn w-full flex items-center ${hasBadge ? 'justify-between gap-2' : 'gap-2.5'} px-3 py-2.5 rounded-xl text-left transition cursor-pointer ` + (
-          isCurrent
-            ? 'bg-emerald-800/90 text-white font-bold shadow-xs ring-1 ring-emerald-400/20'
-            : 'text-emerald-100/80 hover:bg-white/[0.06] hover:text-white'
-        );
-      });
-
-      const heading = document.getElementById('page-heading');
-      if (heading) heading.textContent = TAB_TITLES[target];
-
-      if (target === 'gis') {
-        initLaboMapIfNeeded();
-        setTimeout(() => { if (gisController.map) gisController.map.invalidateSize(); }, 100);
-      } else if (target === 'status' || target === 'feedback') {
-        renderStatusReportView();
-        renderAdminFeedbackTable();
-      } else if (target === 'governance') {
-        loadGovernanceState();
-      } else if (target === 'financials') {
-        renderCharts();
-      } else if (target === 'clusters') {
-        renderClusterSummaryAndTable();
-      } else if (target === 'master-data') {
-        const frame = document.getElementById('master-data-frame');
-        if (frame) {
-          if (!frame.getAttribute('src') && frame.dataset.src) {
-            frame.setAttribute('src', frame.dataset.src);
-          } else if (frame.contentWindow && typeof frame.contentWindow.refreshAllMasterData === 'function') {
-            frame.contentWindow.refreshAllMasterData();
-          }
-        }
-      }
-
-      try {
-        window.history.replaceState(null, '', `#${target}`);
-      } catch (e) {}
-
-      toggleSidebar(false);
-    }
-
-    function printSectionReport(tabName) {
-      const panelId = tabName === 'financials' ? 'panel-financials'
-        : tabName === 'clusters' ? 'panel-clusters'
-        : tabName === 'audit' ? 'panel-audit'
-        : tabName === 'feedback' ? 'panel-feedback'
-        : tabName === 'status' ? 'panel-status'
-        : null;
-      if (!panelId) {
-        window.print();
-        return;
-      }
-      switchTab(tabName);
-      const season = document.getElementById('season-filter')?.value || 'All';
-      const printDate = document.getElementById('print-fin-date');
-      const printMeta = document.getElementById('print-fin-meta');
-      if (printDate) {
-        printDate.textContent = 'Generated: ' + new Date().toLocaleString('en-PH');
-      }
-      if (printMeta) {
-        printMeta.textContent = `Season Scope: ${season === 'All' ? 'All Seasons' : season} \u2022 Prepared by: <?= htmlspecialchars($currentName) ?> (<?= htmlspecialchars($currentTitle) ?>)`;
-      }
-
-      document.body.classList.add('printing-report');
-      setTimeout(() => {
-        window.print();
-        setTimeout(() => {
-          document.body.classList.remove('printing-report');
-        }, 250);
-      }, 120);
-    }
-
-    function showBanner(message, type = 'info') {
-      const banner = document.getElementById('status-banner');
-      if (!banner) return;
-      banner.className = 'mx-4 sm:mx-6 mt-4 px-4 py-2.5 rounded-xl text-xs font-semibold border no-print';
-      if (type === 'success') {
-        banner.classList.add('bg-emerald-50', 'border-emerald-300', 'text-emerald-900');
-      } else if (type === 'warn') {
-        banner.classList.add('bg-amber-50', 'border-amber-300', 'text-amber-950');
-      } else if (type === 'error') {
-        banner.classList.add('bg-red-50', 'border-red-300', 'text-red-800');
-      } else {
-        banner.classList.add('bg-slate-50', 'border-slate-300', 'text-slate-800');
-      }
-      banner.textContent = message;
-      banner.classList.remove('hidden');
-    }
-
-    function formatPeso(amount) {
-      return '\u20B1' + Number(amount || 0).toLocaleString('en-PH', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      });
-    }
-
-    function escapeHtml(value) {
-      return String(value ?? '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&#039;');
-    }
-
-    function toggleAlertsPanel() {
-      const panel = document.getElementById('alerts-panel');
-      if (panel) panel.classList.toggle('hidden');
-    }
-
-    const commonChartOptions = {
-      responsive: true,
-      maintainAspectRatio: false,
-      layout: {
-        padding: {
-          top: 8,
-          right: 12,
-          bottom: 12,
-          left: 4,
-        },
-      },
-    };
-
-    function renderCharts() {
-      const ovCtx = document.getElementById('overview-chart');
-      if (ovCtx && typeof Chart !== 'undefined') {
-        if (overviewChart) overviewChart.destroy();
-        overviewChart = new Chart(ovCtx, {
-          type: 'bar',
-          data: {
-            labels: ['Disbursed Value (\u20B1)', 'Remaining Stock Value (\u20B1)'],
-            datasets: [{
-              label: 'Valuation (PHP)',
-              data: [Number(lastFinancialData.disbursed || 0), Number(lastFinancialData.stock || 0)],
-              backgroundColor: ['#047857', '#1d4ed8'],
-              borderRadius: 8,
-              maxBarThickness: 110,
-            }],
-          },
-          options: {
-            ...commonChartOptions,
-            plugins: { legend: { display: false } },
-            scales: {
-              y: {
-                beginAtZero: true,
-                grid: { color: '#e2e8f0' },
-                ticks: { color: '#64748b', font: { family: 'Inter, system-ui, sans-serif', size: 11 } },
-              },
-              x: {
-                grid: { display: false },
-                ticks: { color: '#334155', padding: 6, font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' } },
-              },
-            },
-          },
-        });
-      }
-
-      const finCtx = document.getElementById('fin-chart');
-      if (finCtx && typeof Chart !== 'undefined') {
-        if (finChart) finChart.destroy();
-        finChart = new Chart(finCtx, {
-          type: 'bar',
-          data: {
-            labels: ['Hybrid Seeds (\u20B15,000/15kg)', 'Inbred Seeds (\u20B11,280/20kg)'],
-            datasets: [
-              {
-                label: 'Disbursed (\u20B1)',
-                data: [Number(lastFinancialData.hybridDisbursed || 0), Number(lastFinancialData.inbredDisbursed || 0)],
-                backgroundColor: '#059669',
-                borderRadius: 8,
-                maxBarThickness: 84,
-              },
-              {
-                label: 'Warehouse Stock (\u20B1)',
-                data: [Number(lastFinancialData.hybridStock || 0), Number(lastFinancialData.inbredStock || 0)],
-                backgroundColor: '#2563eb',
-                borderRadius: 8,
-                maxBarThickness: 84,
-              },
-            ],
-          },
-          options: {
-            ...commonChartOptions,
-            scales: {
-              y: {
-                beginAtZero: true,
-                grid: { color: '#e2e8f0' },
-                ticks: { color: '#64748b', font: { family: 'Inter, system-ui, sans-serif', size: 11 } },
-              },
-              x: {
-                grid: { display: false },
-                ticks: { color: '#334155', padding: 6, font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' } },
-              },
-            },
-          },
-        });
-      }
-    }
-
-    async function loadGovernanceState() {
-      try {
-        const res = await fetch('api_admin_command.php?action=governance_state');
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          showBanner(data.error || 'Failed to load governance state.', 'error');
-          return;
-        }
-        govState = data;
-
-        const openFb = (data.feedback || []).filter(f => f.status !== 'Resolved / Closed').length;
-        const flaggedLots = (data.batches || []).filter(b => Number(b.is_flagged) === 1).length;
-        const unreviewedClusters = (data.clusters || []).filter(c => Number(c.needs_da_signoff_attention) === 1).length;
-
-        const badge = document.getElementById('gov-attention-badge');
-        if (badge) badge.textContent = String(openFb + flaggedLots + unreviewedClusters);
-
-        renderGovernanceFeedback();
-        renderGovernanceBatches();
-        renderGovernanceClusters();
-      } catch (e) {
-        // Ignore if governance endpoint is unavailable
-      }
-    }
-
-    function renderGovernanceFeedback() {
-      const tbody = document.getElementById('gov-fb-tbody');
-      if (!tbody) return;
-
-      const stFilter = document.getElementById('gov-fb-status')?.value || 'ALL';
-      const sevFilter = document.getElementById('gov-fb-severity')?.value || 'ALL';
-      const brgyFilter = (document.getElementById('gov-fb-brgy')?.value || '').trim().toLowerCase();
-
-      const staffOptions = (govState.staff || []).map(s =>
-        `<option value="${s.id}">${escapeHtml(s.full_name)} (${escapeHtml(s.role)})</option>`
-      ).join('');
-
-      const rows = (govState.feedback || []).filter(f => {
-        if (stFilter !== 'ALL' && f.status !== stFilter) return false;
-        if (sevFilter !== 'ALL' && f.severity !== sevFilter) return false;
-        if (brgyFilter && !String(f.barangay_name || '').toLowerCase().includes(brgyFilter)) return false;
-        return true;
-      });
-
-      if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="5" class="py-5 text-center text-slate-400">No barangay feedback items match current filters.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = rows.map(f => {
-        const isAging = f.status !== 'Resolved / Closed' && (!f.assigned_to_user_id || Number(f.age_hours) >= 48);
-        return `
-          <tr class="${isAging ? 'bg-amber-50/60' : ''}">
-            <td class="py-2.5 px-3">
-              <div class="font-mono font-bold text-slate-900">${escapeHtml(f.report_code)}</div>
-              <div class="text-[11px] ${isAging ? 'text-amber-800 font-bold' : 'text-slate-500'}">${Number(f.age_hours)}h ago &bull; ${escapeHtml(f.status)}</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <div class="font-bold text-slate-800">${escapeHtml(f.barangay_name)}</div>
-              <div class="font-mono text-[11px] text-slate-600">Lot ${escapeHtml(f.lot_number)} (${escapeHtml(f.variety_code)})</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <span class="px-2 py-0.5 rounded-full font-bold ${f.severity === 'Critical' || f.severity === 'High' ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-700'}">${escapeHtml(f.severity)}</span>
-              <div class="font-semibold text-slate-800 mt-1">${escapeHtml(f.issue_type)} (${Number(f.affected_bags)} bags)</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <select id="fb-assignee-${f.id}" class="h-8 border border-slate-300 rounded-lg px-2 bg-white">
-                <option value="">-- Unassigned --</option>
-                ${staffOptions}
+              <label for="recBarangaySelect" class="block text-xs font-semibold text-slate-600 mb-1">Target Barangay (52 Barangays)</label>
+              <select id="recBarangaySelect" onchange="updateRecommendation(false); onFarmerOrLotChange();" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <?php foreach ($barangays_list as $b): ?>
+                  <option value="<?= (int)$b['id'] ?>"
+                    data-name="<?= htmlspecialchars($b['name']) ?>"
+                    data-irr="<?= (float)$b['irrigated_ha'] ?>"
+                    data-low="<?= (float)$b['rainfed_lowland_ha'] ?>"
+                    data-upl="<?= (float)$b['rainfed_upland_ha'] ?>"
+                    data-dom="<?= htmlspecialchars($b['dominant_ecosystem']) ?>">
+                    #<?= (int)$b['brgy_number'] ?> — <?= htmlspecialchars($b['name']) ?> (<?= htmlspecialchars($b['dominant_ecosystem']) ?>)
+                  </option>
+                <?php endforeach; ?>
               </select>
-              ${f.assigned_to_name ? `<div class="text-[11px] text-emerald-800 mt-1">Current: ${escapeHtml(f.assigned_to_name)}</div>` : ''}
-            </td>
-            <td class="py-2.5 px-3 space-y-1.5">
-              <input id="fb-note-${f.id}" type="text" placeholder="Triage / inspection / mandatory resolution note..." class="w-full h-8 border border-slate-300 rounded-lg px-2.5" />
-              <div class="flex flex-wrap gap-1.5">
-                <button type="button" onclick="submitFeedbackAction(${f.id}, 'assign')" class="px-2.5 py-1 rounded-lg bg-slate-800 text-white font-semibold cursor-pointer">Assign</button>
-                <button type="button" onclick="submitFeedbackAction(${f.id}, 'request_inspection', 'field_visit', ${f.batch_id})" class="px-2.5 py-1 rounded-lg bg-sky-700 text-white font-semibold cursor-pointer">Field Visit</button>
-                <button type="button" onclick="submitFeedbackAction(${f.id}, 'request_inspection', 'seed_retest', ${f.batch_id})" class="px-2.5 py-1 rounded-lg bg-amber-700 text-white font-semibold cursor-pointer">Seed Retest</button>
-                <button type="button" onclick="submitFeedbackAction(${f.id}, 'resolve')" class="px-2.5 py-1 rounded-lg bg-emerald-700 text-white font-semibold cursor-pointer">Resolve / Close</button>
-              </div>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      rows.forEach(f => {
-        const sel = document.getElementById(`fb-assignee-${f.id}`);
-        if (sel && f.assigned_to_user_id) sel.value = String(f.assigned_to_user_id);
-      });
-    }
-
-    async function submitFeedbackAction(feedbackId, operation, inspectionType = 'field_visit', linkedLotId = 0) {
-      const assignedTo = Number(document.getElementById(`fb-assignee-${feedbackId}`)?.value || 0);
-      const notes = document.getElementById(`fb-note-${feedbackId}`)?.value.trim() || '';
-
-      const res = await fetch('api_admin_command.php', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'triage_feedback',
-          csrf_token: CSRF_TOKEN,
-          feedback_id: feedbackId,
-          operation,
-          assigned_to_user_id: assignedTo,
-          inspection_type: inspectionType,
-          linked_lot_id: linkedLotId,
-          notes
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        showBanner(data.error || 'Feedback action failed.', 'error');
-        return;
-      }
-      showBanner(data.message, 'success');
-      await loadGovernanceState();
-    }
-
-    function renderGovernanceBatches() {
-      const tbody = document.getElementById('gov-batch-tbody');
-      if (!tbody) return;
-      const flaggedOnly = document.getElementById('gov-batch-flagged-only')?.checked ?? true;
-
-      const rows = (govState.batches || []).filter(b => !flaggedOnly || Number(b.is_flagged) === 1);
-      if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="5" class="py-5 text-center text-slate-400">No seed batches require quality intervention.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = rows.map(b => {
-        const germ = Number(b.latest_germination_pct);
-        const moist = Number(b.latest_moisture_pct);
-        const locked = Number(b.distribution_locked) === 1;
-        return `
-          <tr class="${locked ? 'bg-red-50/40' : ''}">
-            <td class="py-2.5 px-3">
-              <div class="font-mono font-bold text-slate-900">${escapeHtml(b.lot_number)}</div>
-              <div class="text-[11px] text-slate-600">${escapeHtml(b.variety_code)} (${escapeHtml(b.seed_class)}) &bull; ${Number(b.bags_remaining)} bags</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <div class="${germ < 85 ? 'text-red-700 font-bold' : 'text-emerald-800'}">Germ: ${germ.toFixed(2)}% <span class="text-slate-400">(min 85.0%)</span></div>
-              <div class="${moist > 14 ? 'text-red-700 font-bold' : 'text-emerald-800'}">Moisture: ${moist.toFixed(2)}% <span class="text-slate-400">(max 14.0%)</span></div>
-            </td>
-            <td class="py-2.5 px-3">
-              <div>${escapeHtml(b.next_retest_due_date)}</div>
-              <div class="text-[11px] ${Number(b.days_to_retest) <= 14 ? 'text-amber-700 font-bold' : 'text-slate-500'}">${Number(b.days_to_retest)} days left</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <span class="px-2 py-0.5 rounded-full font-bold ${locked ? 'bg-red-100 text-red-800' : 'bg-emerald-100 text-emerald-800'}">
-                ${locked ? 'LOCKED' : 'RELEASED'} (${escapeHtml(b.quality_status)})
-              </span>
-              ${b.quarantine_reason ? `<div class="text-[11px] text-slate-600 mt-1">${escapeHtml(b.quarantine_reason)}</div>` : ''}
-            </td>
-            <td class="py-2.5 px-3 space-y-1.5">
-              <input id="batch-reason-${b.batch_id}" type="text" placeholder="Mandatory decision reason..." class="w-full h-8 border border-slate-300 rounded-lg px-2.5" />
-              <div class="flex flex-wrap gap-1.5">
-                <button type="button" onclick="submitBatchDecision(${b.batch_id}, 'quarantined')" class="px-2.5 py-1 rounded-lg bg-red-700 text-white font-semibold cursor-pointer">Quarantine / Hold</button>
-                <button type="button" onclick="submitBatchDecision(${b.batch_id}, 'retest_requested')" class="px-2.5 py-1 rounded-lg bg-amber-700 text-white font-semibold cursor-pointer">Order Retest</button>
-                <button type="button" onclick="submitBatchDecision(${b.batch_id}, 'released')" class="px-2.5 py-1 rounded-lg bg-emerald-700 text-white font-semibold cursor-pointer">Approve / Release</button>
-              </div>
-            </td>
-          </tr>
-        `;
-      }).join('');
-    }
-
-    async function submitBatchDecision(batchId, decision) {
-      const reason = document.getElementById(`batch-reason-${batchId}`)?.value.trim() || '';
-      const res = await fetch('api_admin_command.php', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'batch_quality_decision',
-          csrf_token: CSRF_TOKEN,
-          batch_id: batchId,
-          decision,
-          reason
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        showBanner(data.error || 'Batch decision failed.', 'error');
-        return;
-      }
-      showBanner(data.message, 'success');
-      await loadGovernanceState();
-    }
-
-    function renderGovernanceClusters() {
-      const tbody = document.getElementById('gov-cluster-tbody');
-      const warnBox = document.getElementById('da-signoff-warning');
-      if (!tbody) return;
-
-      const highVarOnly = document.getElementById('gov-cluster-highvar')?.checked ?? false;
-      const attentionCount = (govState.clusters || []).filter(c => Number(c.needs_da_signoff_attention) === 1).length;
-
-      if (warnBox) {
-        if (attentionCount > 0) {
-          warnBox.classList.remove('hidden');
-          warnBox.textContent = `${attentionCount} high-variance cluster(s) (|variance| >= 15%) still require a documented override reason or DA RFO 5 review sign-off before export.`;
-        } else {
-          warnBox.classList.add('hidden');
-        }
-      }
-
-      const rows = (govState.clusters || []).filter(c => !highVarOnly || Number(c.abs_variance_pct) >= 15);
-      if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="5" class="py-5 text-center text-slate-400">No cluster allocation records match filter.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = rows.map(c => {
-        const highVar = Number(c.abs_variance_pct) >= 15;
-        return `
-          <tr class="${Number(c.needs_da_signoff_attention) === 1 ? 'bg-amber-50/60' : ''}">
-            <td class="py-2.5 px-3">
-              <div class="font-bold text-slate-900">Cluster ${Number(c.cluster_number)}</div>
-              <div class="text-[11px] text-slate-500">${escapeHtml(c.season_year)} &bull; ${escapeHtml(c.endorsement_status)}</div>
-            </td>
-            <td class="py-2.5 px-3">
-              <div>Base: <strong>${Number(c.baseline_allocation).toFixed(2)}</strong></div>
-              <div>Curr: <strong>${Number(c.current_allocation).toFixed(2)}</strong></div>
-            </td>
-            <td class="py-2.5 px-3">
-              <span class="px-2 py-0.5 rounded-full font-bold ${highVar ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-700'}">
-                ${Number(c.variance_pct).toFixed(2)}%
-              </span>
-              <div class="text-[11px] text-slate-500 mt-1">Overrides: <strong>${Number(c.override_count)}</strong></div>
-            </td>
-            <td class="py-2.5 px-3">
-              <div class="text-slate-700">${escapeHtml(c.override_reason || 'No override logged')}</div>
-              ${c.last_override_by_name ? `<div class="text-[11px] text-slate-500">By ${escapeHtml(c.last_override_by_name)} (${escapeHtml(c.last_override_at || '')})</div>` : ''}
-            </td>
-            <td class="py-2.5 px-3 space-y-1.5">
-              <div class="flex gap-1.5">
-                <input id="cl-val-${c.cluster_allocation_id}" type="number" step="0.01" min="0" value="${Number(c.current_allocation).toFixed(2)}" class="w-24 h-8 border border-slate-300 rounded-lg px-2" />
-                <input id="cl-note-${c.cluster_allocation_id}" type="text" placeholder="Override / DA review note..." class="flex-1 h-8 border border-slate-300 rounded-lg px-2" />
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                <button type="button" onclick="submitClusterAction(${c.cluster_allocation_id}, 'override')" class="px-2.5 py-1 rounded-lg bg-slate-800 text-white font-semibold cursor-pointer">Save Override</button>
-                <button type="button" onclick="submitClusterAction(${c.cluster_allocation_id}, 'review', 'reviewed')" class="px-2.5 py-1 rounded-lg bg-emerald-700 text-white font-semibold cursor-pointer">Mark Reviewed</button>
-                <button type="button" onclick="submitClusterAction(${c.cluster_allocation_id}, 'review', 'flagged')" class="px-2.5 py-1 rounded-lg bg-amber-700 text-white font-semibold cursor-pointer">Flag for DA</button>
-              </div>
-            </td>
-          </tr>
-        `;
-      }).join('');
-    }
-
-    async function submitClusterAction(clusterAllocationId, operation, daReviewStatus = 'reviewed') {
-      const newAllocation = Number(document.getElementById(`cl-val-${clusterAllocationId}`)?.value || 0);
-      const reason = document.getElementById(`cl-note-${clusterAllocationId}`)?.value.trim() || '';
-
-      const res = await fetch('api_admin_command.php', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'cluster_allocation_action',
-          csrf_token: CSRF_TOKEN,
-          cluster_allocation_id: clusterAllocationId,
-          operation,
-          new_allocation: newAllocation,
-          da_review_status: daReviewStatus,
-          reason
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        showBanner(data.error || 'Cluster action failed.', 'error');
-        return;
-      }
-      showBanner(data.message, 'success');
-      await loadGovernanceState();
-    }
-
-    function setFinancialClassFilter(filterKey) {
-      activeFinancialClassFilter = filterKey;
-      document.querySelectorAll('.fin-filter-btn').forEach((btn) => {
-        const active = btn.getAttribute('data-fin-filter') === filterKey;
-        btn.className = 'fin-filter-btn px-2.5 py-1 rounded-lg cursor-pointer transition ' + (
-          active ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-        );
-      });
-      renderFinancialLedgerTable();
-    }
-
-    function setClusterStatusPill(pillKey) {
-      activeClusterPill = pillKey;
-      const chk = document.getElementById('variance-only-toggle');
-      if (chk) chk.checked = pillKey === 'variance';
-      document.querySelectorAll('.cls-pill-btn').forEach((btn) => {
-        const active = btn.getAttribute('data-cls-pill') === pillKey;
-        btn.className = 'cls-pill-btn px-2.5 py-1 rounded-lg cursor-pointer transition ' + (
-          active ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-        );
-      });
-      renderClusterTable();
-    }
-
-    function syncClusterVarianceCheckbox() {
-      const chk = document.getElementById('variance-only-toggle');
-      const nextPill = chk && chk.checked ? 'variance' : 'all';
-      activeClusterPill = nextPill;
-      document.querySelectorAll('.cls-pill-btn').forEach((btn) => {
-        const active = btn.getAttribute('data-cls-pill') === nextPill;
-        btn.className = 'cls-pill-btn px-2.5 py-1 rounded-lg cursor-pointer transition ' + (
-          active ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-        );
-      });
-      renderClusterTable();
-    }
-
-    function renderOverviewPriorityFeed() {
-      const feed = document.getElementById('overview-priority-feed');
-      const fbSummary = document.getElementById('overview-feedback-summary');
-      const navFbCount = document.getElementById('nav-feedback-count');
-      if (!feed) return;
-
-      const fieldReports = Array.isArray(lastStatusReport.field_reports) ? lastStatusReport.field_reports : [];
-      if (fbSummary) fbSummary.textContent = `${fieldReports.length} ${fieldReports.length === 1 ? 'Report' : 'Reports'}`;
-      if (navFbCount) navFbCount.textContent = String(fieldReports.length);
-
-      const items = [];
-
-      lastClusterRows.forEach((c) => {
-        const isVar = Number(c.variance_flag || 0) === 1 || Number(c.override_count || 0) > 0;
-        if (isVar) {
-          items.push({
-            title: c.cluster_name || ('Cluster ' + (c.cluster_number || '')),
-            meta: `${Number(c.actual_farmers_served || 0)}/${Number(c.target_farmers || 0)} farmers \u2022 ${Number(c.override_count || 0)} overrides`,
-            badge: 'Cluster Variance',
-            badgeClass: 'bg-amber-100 text-amber-900',
-            tab: 'clusters',
-          });
-        }
-      });
-
-      (lastStatusReport.batches || []).forEach((b) => {
-        const st = String(b.viability_status || '');
-        if (st.toLowerCase().includes('quarantin') || st.toLowerCase().includes('retest')) {
-          items.push({
-            title: `${b.lot_number} (${b.variety_code})`,
-            meta: `${Number(b.bags_remaining || 0)} bags remaining \u2022 ${st}`,
-            badge: st.toLowerCase().includes('quarantin') ? 'Quarantined' : 'Retest Watch',
-            badgeClass: st.toLowerCase().includes('quarantin') ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900',
-            tab: 'audit',
-          });
-        }
-      });
-
-      fieldReports.slice(0, 2).forEach((r) => {
-        items.push({
-          title: `${r.barangay_name || 'Barangay'} \u2022 ${r.issue_type || 'Feedback'}`,
-          meta: `${r.report_code || ''} \u2022 ${r.status || 'Open'}`,
-          badge: 'Field Escalation',
-          badgeClass: 'bg-sky-100 text-sky-900',
-          tab: 'feedback',
-        });
-      });
-
-      if (!items.length) {
-        feed.innerHTML = `
-          <div class="p-3.5 rounded-xl border border-emerald-200/80 bg-emerald-50/50 text-xs text-emerald-900 font-medium">
-            All monitored clusters and seed lots are currently within baseline thresholds.
-          </div>
-        `;
-        return;
-      }
-
-      feed.innerHTML = items.slice(0, 4).map((it) => `
-        <button
-          type="button"
-          onclick="switchTab('${it.tab}')"
-          class="w-full text-left p-3 rounded-xl border border-slate-200/90 hover:border-emerald-600/60 hover:bg-slate-50/80 transition flex items-start justify-between gap-2 cursor-pointer"
-        >
-          <div class="min-w-0">
-            <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(it.title)}</div>
-            <div class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(it.meta)}</div>
-          </div>
-          <span class="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full ${it.badgeClass}">${escapeHtml(it.badge)}</span>
-        </button>
-      `).join('');
-    }
-
-    function renderAdminFeedbackTable() {
-      const tbody = document.getElementById('admin-feedback-tbody');
-      if (!tbody) return;
-      const reports = Array.isArray(lastStatusReport.field_reports) ? lastStatusReport.field_reports : [];
-      if (!reports.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="py-5 px-3 text-center text-slate-400">No barangay field feedback reports recorded yet.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = reports.map((r) => `
-        <tr class="hover:bg-slate-50/70">
-          <td class="py-2.5 px-3 font-mono font-bold text-slate-900">${escapeHtml(r.report_code || '')}</td>
-          <td class="py-2.5 px-3 font-semibold text-slate-800">${escapeHtml(r.barangay_name || '')}</td>
-          <td class="py-2.5 px-3 text-slate-700">${escapeHtml(r.issue_type || 'Observation')}</td>
-          <td class="py-2.5 px-3 text-slate-500">${escapeHtml(r.report_date || '')}</td>
-          <td class="py-2.5 px-3"><span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 text-sky-900">${escapeHtml(r.status || 'Open')}</span></td>
-        </tr>
-      `).join('');
-    }
-
-    function renderFinancialLedgerTable() {
-      const tbody = document.getElementById('fin-ledger-tbody');
-      const tfoot = document.getElementById('fin-ledger-tfoot');
-      if (!tbody) return;
-
-      const filterText = (document.getElementById('fin-lot-search')?.value || '').trim().toLowerCase();
-      const rows = (lastFinancialData.lotRows || []).filter((r) => {
-        const cls = String(r.seed_class || '').toLowerCase();
-        const st  = String(r.viability_status || '').toLowerCase();
-        if (activeFinancialClassFilter === 'hybrid' && !cls.includes('hybrid')) return false;
-        if (activeFinancialClassFilter === 'inbred' && cls.includes('hybrid')) return false;
-        if (activeFinancialClassFilter === 'risk' && !(st.includes('quarantin') || st.includes('retest'))) return false;
-
-        if (!filterText) return true;
-        return String(r.lot_number || '').toLowerCase().includes(filterText) ||
-               String(r.variety_code || '').toLowerCase().includes(filterText) ||
-               String(r.seed_class || '').toLowerCase().includes(filterText);
-      });
-
-      if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="8" class="py-5 px-3 text-center text-slate-500">No seed lot valuation records match this filter.</td></tr>';
-        if (tfoot) tfoot.innerHTML = '';
-        return;
-      }
-
-      let sumIssuedBags = 0;
-      let sumDisbursed = 0;
-      let sumRemainingBags = 0;
-      let sumStock = 0;
-
-      tbody.innerHTML = rows.map((r) => {
-        const bagsIssued = Number(r.bags_issued || 0);
-        const disbursedVal = Number(r.disbursed_value || 0);
-        const bagsRemaining = Number(r.bags_remaining || 0);
-        const stockVal = Number(r.stock_value || 0);
-        const unitCost = Number(r.unit_cost || 0);
-
-        sumIssuedBags += bagsIssued;
-        sumDisbursed += disbursedVal;
-        sumRemainingBags += bagsRemaining;
-        sumStock += stockVal;
-
-        const status = String(r.viability_status || 'Monitored');
-        const badgeClass = status.toLowerCase().includes('quarantin')
-          ? 'bg-red-100 text-red-800 border border-red-200'
-          : (status.toLowerCase().includes('retest')
-            ? 'bg-amber-100 text-amber-800 border border-amber-200'
-            : 'bg-emerald-100 text-emerald-800 border border-emerald-200');
-
-        return `
-          <tr class="hover:bg-slate-50/70">
-            <td class="py-2.5 px-3 font-mono font-bold text-slate-900">${escapeHtml(r.lot_number)}</td>
-            <td class="py-2.5 px-3 font-semibold text-slate-800">${escapeHtml(r.variety_code)} <span class="text-slate-400 font-normal">(${escapeHtml(r.seed_class || '')})</span></td>
-            <td class="py-2.5 px-3 text-right">${formatPeso(unitCost)}</td>
-            <td class="py-2.5 px-3 text-right font-semibold">${bagsIssued.toLocaleString()}</td>
-            <td class="py-2.5 px-3 text-right font-bold text-emerald-800">${formatPeso(disbursedVal)}</td>
-            <td class="py-2.5 px-3 text-right font-semibold">${bagsRemaining.toLocaleString()}</td>
-            <td class="py-2.5 px-3 text-right font-bold text-blue-800">${formatPeso(stockVal)}</td>
-            <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${badgeClass}">${escapeHtml(status)}</span></td>
-          </tr>
-        `;
-      }).join('');
-
-      if (tfoot) {
-        tfoot.innerHTML = `
-          <tr>
-            <td colspan="3" class="py-3 px-3 text-right uppercase text-[11px] tracking-wider text-slate-600">Filtered Schedule Totals (${rows.length} lots)</td>
-            <td class="py-3 px-3 text-right">${sumIssuedBags.toLocaleString()}</td>
-            <td class="py-3 px-3 text-right text-emerald-800">${formatPeso(sumDisbursed)}</td>
-            <td class="py-3 px-3 text-right">${sumRemainingBags.toLocaleString()}</td>
-            <td class="py-3 px-3 text-right text-blue-800">${formatPeso(sumStock)}</td>
-            <td class="py-3 px-3 text-[11px] text-slate-500">Total: ${formatPeso(sumDisbursed + sumStock)}</td>
-          </tr>
-        `;
-      }
-    }
-
-    function renderClusterSummaryAndTable() {
-      const allRows = Array.isArray(lastClusterRows) ? lastClusterRows : [];
-
-      let totTargetFarmers = 0;
-      let totTargetArea = 0;
-      let totActualFarmers = 0;
-      let totActualArea = 0;
-      let totOverrides = 0;
-      let totVarianceClusters = 0;
-
-      allRows.forEach((c) => {
-        totTargetFarmers += Number(c.target_farmers || 0);
-        totTargetArea += Number(c.target_area_ha || 0);
-        totActualFarmers += Number(c.actual_farmers_served || 0);
-        totActualArea += Number(c.actual_area_ha || 0);
-        totOverrides += Number(c.override_count || 0);
-        if (Number(c.variance_flag || 0) === 1 || Number(c.override_count || 0) > 0) {
-          totVarianceClusters += 1;
-        }
-      });
-
-      const farmerPct = totTargetFarmers > 0 ? Math.min(100, (totActualFarmers / totTargetFarmers) * 100) : 0;
-      const areaPct = totTargetArea > 0 ? Math.min(100, (totActualArea / totTargetArea) * 100) : 0;
-      const gapFarmers = Math.max(0, totTargetFarmers - totActualFarmers);
-      const gapArea = Math.max(0, totTargetArea - totActualArea);
-
-      const elTargetF = document.getElementById('cls-sum-target-farmers');
-      const elActualF = document.getElementById('cls-sum-actual-farmers');
-      const elBarF = document.getElementById('cls-farmer-bar');
-      const elTargetA = document.getElementById('cls-sum-target-area');
-      const elActualA = document.getElementById('cls-sum-actual-area');
-      const elBarA = document.getElementById('cls-area-bar');
-      const elGapF = document.getElementById('cls-sum-gap-farmers');
-      const elGapA = document.getElementById('cls-sum-gap-area');
-      const elVar = document.getElementById('cls-sum-variances');
-      const elOvr = document.getElementById('cls-sum-overrides');
-
-      if (elTargetF) elTargetF.textContent = totTargetFarmers.toLocaleString();
-      if (elActualF) elActualF.textContent = `${totActualFarmers.toLocaleString()} served (${farmerPct.toFixed(1)}%)`;
-      if (elBarF) elBarF.style.width = `${farmerPct.toFixed(1)}%`;
-
-      if (elTargetA) elTargetA.innerHTML = `${totTargetArea.toFixed(4)} <span class="text-xs font-semibold text-slate-500">ha</span>`;
-      if (elActualA) elActualA.textContent = `${totActualArea.toFixed(2)} ha covered (${areaPct.toFixed(1)}%)`;
-      if (elBarA) elBarA.style.width = `${areaPct.toFixed(1)}%`;
-
-      if (elGapF) elGapF.innerHTML = `${gapFarmers.toLocaleString()} <span class="text-xs font-semibold text-slate-500">farmers</span>`;
-      if (elGapA) elGapA.textContent = `${gapArea.toFixed(2)} ha unserved`;
-
-      if (elVar) elVar.innerHTML = `${totVarianceClusters} <span class="text-xs font-semibold text-slate-500">/ ${allRows.length} clusters</span>`;
-      if (elOvr) elOvr.textContent = `${totOverrides.toLocaleString()} total overrides logged`;
-
-      renderClusterTable();
-    }
-
-    function renderClusterTable() {
-      const tbody = document.getElementById('cluster-tbody');
-      const tfoot = document.getElementById('cluster-tfoot');
-      if (!tbody) return;
-
-      const filterText = (document.getElementById('cluster-filter')?.value || '').trim().toLowerCase();
-      const varianceOnly = Boolean(document.getElementById('variance-only-toggle')?.checked) || activeClusterPill === 'variance';
-      const onTrackOnly = activeClusterPill === 'ontrack' && !varianceOnly;
-
-      const rows = lastClusterRows.filter((row) => {
-        const isVariance = Number(row.variance_flag || 0) === 1 || Number(row.override_count || 0) > 0;
-        if (varianceOnly && !isVariance) return false;
-        if (onTrackOnly && isVariance) return false;
-        if (!filterText) return true;
-        return JSON.stringify(row).toLowerCase().includes(filterText);
-      });
-
-      if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="py-5 px-3 text-center text-xs text-slate-500">No cluster records match the current filter.</td></tr>';
-        if (tfoot) tfoot.innerHTML = '';
-        return;
-      }
-
-      let subTargetF = 0;
-      let subTargetA = 0;
-      let subActualF = 0;
-      let subActualA = 0;
-      let subOverrides = 0;
-
-      tbody.innerHTML = rows.map((row) => {
-        const assocCount = Number(row.total_associations || 0);
-        const targetF = Number(row.target_farmers || 0);
-        const targetA = Number(row.target_area_ha || 0);
-        const actualF = Number(row.actual_farmers_served || 0);
-        const actualA = Number(row.actual_area_ha || 0);
-        const overrides = Number(row.override_count || 0);
-        const isVar = Number(row.variance_flag || 0) === 1 || overrides > 0;
-
-        subTargetF += targetF;
-        subTargetA += targetA;
-        subActualF += actualF;
-        subActualA += actualA;
-        subOverrides += overrides;
-
-        const fPct = Number(row.farmer_completion_pct ?? (targetF > 0 ? (actualF / targetF) * 100 : 0));
-        const aPct = Number(row.area_completion_pct ?? (targetA > 0 ? (actualA / targetA) * 100 : 0));
-        const statusLabel = row.variance_status || (isVar ? 'Under Target' : 'On Track');
-
-        return `
-          <tr class="hover:bg-slate-50/80 transition">
-            <td class="py-3 px-3 align-top">
-              <div class="font-bold text-slate-900">${escapeHtml(row.cluster_name || ('Cluster ' + (row.cluster_number || '')))}</div>
-              <div class="text-[11px] text-slate-500 mt-0.5">${assocCount} ${assocCount === 1 ? 'association' : 'associations'} &bull; ${escapeHtml(row.endorsement_status || 'Endorsed to DA RFO 5')}</div>
-            </td>
-            <td class="py-3 px-3 text-right font-semibold text-slate-800 align-top">${targetF.toLocaleString()}</td>
-            <td class="py-3 px-3 text-right text-slate-700 align-top">${targetA.toFixed(4)}</td>
-            <td class="py-3 px-3 align-top min-w-[155px]">
-              <div class="flex items-baseline justify-between gap-2">
-                <span class="font-bold text-slate-900">${actualF.toLocaleString()}</span>
-                <span class="text-[11px] font-semibold text-slate-500">${fPct.toFixed(1)}%</span>
-              </div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1.5">
-                <div class="h-full ${isVar ? 'bg-amber-500' : 'bg-emerald-600'} rounded-full" style="width: ${Math.min(100, Math.max(0, fPct)).toFixed(1)}%"></div>
-              </div>
-            </td>
-            <td class="py-3 px-3 align-top min-w-[165px]">
-              <div class="flex items-baseline justify-between gap-2">
-                <span class="font-semibold text-slate-800">${actualA.toFixed(2)} ha</span>
-                <span class="text-[11px] text-slate-500">${aPct.toFixed(1)}%</span>
-              </div>
-              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1.5">
-                <div class="h-full ${isVar ? 'bg-amber-400' : 'bg-blue-600'} rounded-full" style="width: ${Math.min(100, Math.max(0, aPct)).toFixed(1)}%"></div>
-              </div>
-            </td>
-            <td class="py-3 px-3 text-center align-top">
-              <span class="inline-flex items-center justify-center min-w-6 px-2 py-0.5 rounded-full text-xs font-bold ${overrides > 0 ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-600'}">${overrides}</span>
-            </td>
-            <td class="py-3 px-3 align-top">
-              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${isVar ? 'bg-amber-100 text-amber-900 border border-amber-200/80' : 'bg-emerald-50 text-emerald-800 border border-emerald-200/70'}">
-                ${escapeHtml(statusLabel)}
-              </span>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      if (tfoot) {
-        tfoot.innerHTML = `
-          <tr>
-            <td class="py-3 px-3 uppercase text-[11px] tracking-wider text-slate-600">Displayed Totals (${rows.length} of ${lastClusterRows.length} clusters)</td>
-            <td class="py-3 px-3 text-right">${subTargetF.toLocaleString()}</td>
-            <td class="py-3 px-3 text-right">${subTargetA.toFixed(4)}</td>
-            <td class="py-3 px-3">${subActualF.toLocaleString()} farmers</td>
-            <td class="py-3 px-3">${subActualA.toFixed(2)} ha</td>
-            <td class="py-3 px-3 text-center">${subOverrides}</td>
-            <td class="py-3 px-3 text-[11px] text-slate-500">Ref: Apr 3, 2025</td>
-          </tr>
-        `;
-      }
-    }
-
-    function exportClusterCsv() {
-      const season = document.getElementById('season-filter')?.value || 'All';
-      const lines = [
-        [csvCell('OMAg Labo DA RFO 5 Cluster Accomplishment Report'), csvCell('Season Scope: ' + season), csvCell('Ref: April 3, 2025')],
-        [],
-        [
-          csvCell('Cluster'),
-          csvCell('Associations'),
-          csvCell('Target Farmers'),
-          csvCell('Target Area (ha)'),
-          csvCell('Farmers Served'),
-          csvCell('Area Covered (ha)'),
-          csvCell('Overrides'),
-          csvCell('Variance Status'),
-        ],
-        ...lastClusterRows.map((c) => [
-          csvCell(c.cluster_name || ('Cluster ' + (c.cluster_number || ''))),
-          Number(c.total_associations || 0),
-          Number(c.target_farmers || 0),
-          Number(c.target_area_ha || 0).toFixed(4),
-          Number(c.actual_farmers_served || 0),
-          Number(c.actual_area_ha || 0).toFixed(4),
-          Number(c.override_count || 0),
-          csvCell(c.variance_status || (Number(c.variance_flag || 0) === 1 ? 'Under Target' : 'On Track')),
-        ]),
-      ];
-      downloadCsv('omag_labo_da_rfo5_clusters.csv', lines.map((r) => r.join(',')).join('\n'));
-      showBanner('DA RFO 5 cluster accomplishment CSV exported.', 'success');
-    }
-
-    function renderAuditTable() {
-      const tbody = document.getElementById('audit-tbody');
-      if (!tbody) return;
-      const filterText = (document.getElementById('audit-filter')?.value || '').trim().toLowerCase();
-
-      const rows = lastAuditRows.filter((row) => {
-        if (!filterText) return true;
-        return JSON.stringify(row).toLowerCase().includes(filterText);
-      });
-
-      if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="py-4 px-3 text-center text-xs text-slate-500">No quarantine or viability audit entries found.</td></tr>';
-        return;
-      }
-
-      tbody.innerHTML = rows.map((row) => `
-        <tr class="hover:bg-slate-50/70">
-          <td class="py-2.5 px-3 whitespace-nowrap">${escapeHtml(row.test_date || '')}</td>
-          <td class="py-2.5 px-3 font-mono text-xs font-bold text-slate-900">${escapeHtml(row.lot_number || '')} <span class="font-sans font-normal text-slate-600">(${escapeHtml(row.variety_code || '')})</span></td>
-          <td class="py-2.5 px-3">${row.germination_pct !== null && row.germination_pct !== undefined ? Number(row.germination_pct).toFixed(1) + '%' : '&mdash;'}</td>
-          <td class="py-2.5 px-3">${row.moisture_content_pct !== null && row.moisture_content_pct !== undefined ? Number(row.moisture_content_pct).toFixed(1) + '%' : '&mdash;'}</td>
-          <td class="py-2.5 px-3">${escapeHtml(row.decision_label || row.action_taken || 'Evaluated')}</td>
-          <td class="py-2.5 px-3">${escapeHtml(row.actor_name || 'Assigned Seed Inspector')} <span class="text-xs text-slate-500">(${escapeHtml(row.actor_role || '')})</span></td>
-          <td class="py-2.5 px-3">
-            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-800">
-              ${escapeHtml(row.current_lot_status || 'Monitored')}
-            </span>
-          </td>
-        </tr>
-      `).join('');
-    }
-
-    async function loadStatusReport(showToast = false) {
-      const season = document.getElementById('season-filter')?.value || 'All';
-      try {
-        const res = await fetch(`api_status_report.php?season=${encodeURIComponent(season)}`);
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          throw new Error(data.error || 'Unable to load status report.');
-        }
-        lastStatusReport = data;
-        renderStatusReportView();
-        renderOverviewPriorityFeed();
-        renderAdminFeedbackTable();
-        if (showToast) {
-          showBanner('Consolidated status report updated.', 'success');
-        }
-      } catch (err) {
-        renderStatusReportView();
-        renderOverviewPriorityFeed();
-        renderAdminFeedbackTable();
-        if (showToast) {
-          showBanner(err.message || 'Could not load api_status_report.php.', 'warn');
-        }
-      }
-    }
-
-    function renderStatusReportView() {
-      const filter = document.getElementById('status-report-filter')?.value || 'all';
-      const sumBox = document.getElementById('status-report-summary');
-      const tbody  = document.getElementById('status-report-tbody');
-      if (!tbody) return;
-
-      const s = lastStatusReport.summary || {};
-      if (sumBox) {
-        sumBox.innerHTML = `
-          <div class="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-            <div class="text-[11px] font-bold uppercase text-slate-500">Cluster Variances</div>
-            <div class="text-lg font-extrabold text-amber-700 mt-0.5">${Number(s.cluster_variances || 0)} / ${Number(s.clusters_total || 0)} clusters</div>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-            <div class="text-[11px] font-bold uppercase text-slate-500">Quarantine / Retest Lots</div>
-            <div class="text-lg font-extrabold text-red-700 mt-0.5">${Number(s.batches_quarantined || 0)} quarantined &bull; ${Number(s.batches_retest_watch || 0)} retest</div>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-            <div class="text-[11px] font-bold uppercase text-slate-500">Field Feedback Reports</div>
-            <div class="text-lg font-extrabold text-emerald-800 mt-0.5">${Number(s.field_reports_total || 0)} logged</div>
-          </div>
-        `;
-      }
-
-      const items = [];
-
-      if (filter === 'all' || filter === 'variance') {
-        (lastStatusReport.clusters || []).forEach((c) => {
-          const isVar = Number(c.variance_flag || 0) === 1 || Number(c.override_count || 0) > 0;
-          if (filter === 'variance' && !isVar) return;
-          items.push({
-            category: 'Cluster Accomplishment',
-            ref: c.cluster_name || ('Cluster ' + (c.cluster_number || '')),
-            metrics: `Farmers: ${Number(c.actual_farmers_served || 0)}/${Number(c.target_farmers || 0)} \u2022 Area: ${Number(c.actual_area_ha || 0).toFixed(2)}/${Number(c.target_area_ha || 0).toFixed(2)} ha`,
-            status: c.variance_status || (isVar ? 'Under Target / Variance' : 'On Track'),
-            badge: isVar ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800',
-          });
-        });
-      }
-
-      if (filter === 'all' || filter === 'quarantine') {
-        (lastStatusReport.batches || []).forEach((b) => {
-          const st = String(b.viability_status || 'Monitored');
-          const flagged = st.toLowerCase().includes('quarantin') || st.toLowerCase().includes('retest');
-          if (filter === 'quarantine' && !flagged) return;
-          items.push({
-            category: 'Seed Batch Viability',
-            ref: `${b.lot_number || ''} (${b.variety_code || ''})`,
-            metrics: `Class: ${b.seed_class || 'N/A'} \u2022 Remaining: ${Number(b.bags_remaining || 0)} bags`,
-            status: st,
-            badge: st.toLowerCase().includes('quarantin') ? 'bg-red-100 text-red-800' : (flagged ? 'bg-amber-100 text-amber-800' : 'bg-emerald-50 text-emerald-800'),
-          });
-        });
-      }
-
-      if (filter === 'all' || filter === 'field') {
-        (lastStatusReport.field_reports || []).forEach((r) => {
-          items.push({
-            category: 'Field Monitoring',
-            ref: `${r.report_code || ''} \u2022 ${r.barangay_name || ''}`,
-            metrics: `${r.issue_type || 'Observation'}${r.report_date ? ' \u2022 ' + r.report_date : ''}`,
-            status: r.status || 'Open',
-            badge: 'bg-sky-100 text-sky-900',
-          });
-        });
-      }
-
-      if (!items.length) {
-        tbody.innerHTML = '<tr><td colspan="4" class="py-5 px-3 text-center text-slate-500">No status records match the selected filter.</td></tr>';
-        return;
-      }
-
-      tbody.innerHTML = items.map((row) => `
-        <tr class="hover:bg-slate-50/70">
-          <td class="py-2.5 px-3 font-semibold text-slate-700">${escapeHtml(row.category)}</td>
-          <td class="py-2.5 px-3 font-mono font-bold text-slate-900">${escapeHtml(row.ref)}</td>
-          <td class="py-2.5 px-3 text-slate-600">${escapeHtml(row.metrics)}</td>
-          <td class="py-2.5 px-3"><span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${row.badge}">${escapeHtml(row.status)}</span></td>
-        </tr>
-      `).join('');
-    }
-
-    function downloadCsv(filename, csvText) {
-      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
-
-    function csvCell(val) {
-      return `"${String(val ?? '').replaceAll('"', '""')}"`;
-    }
-
-    function exportFinancialCsv() {
-      const season = document.getElementById('season-filter')?.value || 'All';
-      const lines = [
-        [csvCell('OMAg Labo Financial & Stock Valuation Report'), csvCell('Season Scope: ' + season), csvCell('Generated: ' + new Date().toISOString())],
-        [],
-        [csvCell('Summary Category'), csvCell('Disbursed Value (PHP)'), csvCell('Remaining Stock Value (PHP)')],
-        [csvCell('Hybrid Seeds (15kg/bag)'), lastFinancialData.hybridDisbursed, lastFinancialData.hybridStock],
-        [csvCell('Inbred Seeds (20kg/bag)'), lastFinancialData.inbredDisbursed, lastFinancialData.inbredStock],
-        [csvCell('Total Valuation'), lastFinancialData.disbursed, lastFinancialData.stock],
-        [],
-        [
-          csvCell('Lot Number'),
-          csvCell('Variety Code'),
-          csvCell('Seed Class'),
-          csvCell('Unit Cost (PHP)'),
-          csvCell('Bags Issued'),
-          csvCell('Disbursed Value (PHP)'),
-          csvCell('Bags Remaining'),
-          csvCell('Stock Value (PHP)'),
-          csvCell('Viability Status'),
-        ],
-        ...(lastFinancialData.lotRows || []).map((r) => [
-          csvCell(r.lot_number || ''),
-          csvCell(r.variety_code || ''),
-          csvCell(r.seed_class || ''),
-          Number(r.unit_cost || 0).toFixed(2),
-          Number(r.bags_issued || 0),
-          Number(r.disbursed_value || 0).toFixed(2),
-          Number(r.bags_remaining || 0),
-          Number(r.stock_value || 0).toFixed(2),
-          csvCell(r.viability_status || ''),
-        ]),
-      ];
-      const slugSeason = season.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-      downloadCsv(`omag_labo_financial_report_${slugSeason}.csv`, lines.map((r) => r.join(',')).join('\n'));
-      showBanner('Itemized financial & stock CSV exported.', 'success');
-    }
-
-    function exportFinancialPdf() {
-      const season = document.getElementById('season-filter')?.value || 'All';
-      window.open(`export_financial_pdf.php?season=${encodeURIComponent(season)}`, '_blank', 'noopener');
-    }
-
-    function exportAuditCsv() {
-      const lines = [
-        ['Date', 'Lot Number', 'Variety', 'Germination %', 'Moisture %', 'Action', 'Lot Status'],
-        ...lastAuditRows.map((r) => [
-          csvCell(r.test_date || ''),
-          csvCell(r.lot_number || ''),
-          csvCell(r.variety_code || ''),
-          r.germination_pct ?? '',
-          r.moisture_content_pct ?? '',
-          csvCell(r.decision_label || r.action_taken || ''),
-          csvCell(r.current_lot_status || ''),
-        ]),
-      ];
-      downloadCsv('omag_labo_quarantine_audit.csv', lines.map((r) => r.join(',')).join('\n'));
-      showBanner('Quarantine & viability audit CSV exported.', 'success');
-    }
-
-    function initLaboMapIfNeeded() {
-      gisController.init();
-      gisController.setBarangays(ADMIN_BARANGAYS);
-    }
-
-    function applyGisFilters() {
-      const eco = document.getElementById('gis-eco-filter')?.value || 'All';
-      const search = document.getElementById('gis-brgy-search')?.value || '';
-      gisController.init();
-      gisController.setFilter({ ecosystem: eco, search });
-    }
-
-    function resetMapView() {
-      initLaboMapIfNeeded();
-      const ecoFilter = document.getElementById('gis-eco-filter');
-      const searchInput = document.getElementById('gis-brgy-search');
-      if (ecoFilter) ecoFilter.value = 'All';
-      if (searchInput) searchInput.value = '';
-      gisController.setFilter({ ecosystem: 'All', search: '' });
-      gisController.fitAll();
-    }
-
-    function resetRecommender() {
-      const brgySel = document.getElementById('brgy-select');
-      const infoBox = document.getElementById('eco-brgy-info');
-      const resBox = document.getElementById('eco-results');
-      if (brgySel) brgySel.value = '';
-      if (infoBox) { infoBox.classList.add('hidden'); infoBox.innerHTML = ''; }
-      if (resBox) resBox.innerHTML = '';
-      resetMapView();
-    }
-
-    async function loadRecommendations(syncFromBarangay = false) {
-      const brgySel = document.getElementById('brgy-select');
-      const ecoSel = document.getElementById('eco-select');
-      const infoBox = document.getElementById('eco-brgy-info');
-      const resBox = document.getElementById('eco-results');
-      if (!brgySel || !ecoSel || !resBox) return;
-
-      const opt = brgySel.options[brgySel.selectedIndex];
-      const brgyName = opt && opt.value ? opt.text : '';
-      const domEco = opt?.dataset?.eco || '';
-      const brgyHa = opt?.dataset?.ha || '';
-
-      if (syncFromBarangay && domEco) {
-        const matched = Array.from(ecoSel.options).find((o) => o.value.toLowerCase() === domEco.toLowerCase());
-        if (matched) ecoSel.value = matched.value;
-      }
-
-      if (infoBox && brgyName) {
-        infoBox.classList.remove('hidden');
-        infoBox.innerHTML = `<strong>${escapeHtml(brgyName)}</strong> &bull; Dominant: <strong>${escapeHtml(domEco || 'N/A')}</strong> &bull; Rice Area: <strong>${Number(brgyHa || 0).toFixed(2)} ha</strong>`;
-      } else if (infoBox) {
-        infoBox.classList.add('hidden');
-      }
-
-      if (brgySel.value) {
-        initLaboMapIfNeeded();
-        gisController.focusBarangay(brgySel.value);
-      }
-
-      resBox.innerHTML = '<div class="text-xs text-slate-500">Checking suitable varieties...</div>';
-      try {
-        const res = await fetch(`api_admin_command.php?action=recommendations&ecosystem=${encodeURIComponent(ecoSel.value)}`);
-        const data = await res.json();
-        const items = Array.isArray(data.varieties) ? data.varieties : [];
-        if (!items.length) {
-          resBox.innerHTML = '<div class="text-xs text-slate-500">No catalog varieties matched this ecosystem.</div>';
-          return;
-        }
-        resBox.innerHTML = items.map((v) => `
-          <div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 text-xs">
-            <div class="font-bold text-slate-900">${escapeHtml(v.variety_code)} <span class="text-emerald-700 font-semibold">(${escapeHtml(v.seed_class)})</span></div>
-            <div class="text-slate-600 mt-0.5">${escapeHtml(v.agronomic_traits || '')}</div>
-          </div>
-        `).join('');
-      } catch (e) {
-        resBox.innerHTML = '<div class="text-xs text-red-600">Unable to load ecosystem recommendations.</div>';
-      }
-    }
-
-    function quickTraceLotChip(lotNumber) {
-      const input = document.getElementById('quick-lot-trace-input');
-      if (input) input.value = lotNumber;
-      traceBatchToBarangays();
-    }
-
-    function clearQuickBatchTrace() {
-      const input = document.getElementById('quick-lot-trace-input');
-      const box = document.getElementById('quick-batch-trace-result');
-      if (input) input.value = '';
-      if (box) {
-        box.classList.add('hidden');
-        box.innerHTML = '';
-      }
-    }
-
-    async function traceBatchToBarangays() {
-      const input = document.getElementById('quick-lot-trace-input');
-      const box = document.getElementById('quick-batch-trace-result');
-      const lot = input ? input.value.trim() : '';
-      if (!box) return;
-
-      box.classList.remove('hidden');
-      if (!lot) {
-        box.innerHTML = '<div class="text-xs text-red-600 font-semibold">Please enter or choose a seed lot number.</div>';
-        return;
-      }
-
-      box.innerHTML = `<div class="text-xs text-slate-500">Tracing barangay destinations for <strong class="font-mono">${escapeHtml(lot)}</strong>...</div>`;
-
-      try {
-        const res = await fetch(`api_batch_area_trace.php?lot_number=${encodeURIComponent(lot)}`);
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          box.innerHTML = `<div class="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">${escapeHtml(data.error || 'Lot not found.')}</div>`;
-          return;
-        }
-
-        const batch = data.batch || {};
-        const areas = Array.isArray(data.affected_areas) ? data.affected_areas : [];
-
-        if (!areas.length) {
-          box.innerHTML = `
-            <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-              Lot <strong class="font-mono text-slate-900">${escapeHtml(batch.lot_number || lot)}</strong> (${escapeHtml(batch.variety_code || '')}) has <strong>no barangay distributions</strong> recorded yet. Remaining in warehouse: <strong>${Number(batch.bags_remaining || 0)}</strong> bags.
-            </div>
-          `;
-          return;
-        }
-
-        const brgyListHtml = areas.map((a) => `
-          <div class="rounded-xl border border-emerald-200/80 bg-emerald-50/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-            <div>
-              <span class="font-extrabold text-slate-900">${escapeHtml(a.barangay_name)}</span>
-              <span class="text-slate-500">&bull; ${escapeHtml(a.dominant_ecosystem || 'N/A')}</span>
-            </div>
-            <div class="flex items-center gap-3 font-semibold text-slate-800">
-              <span>${Number(a.farmers_served || 0)} farmers</span>
-              <span class="text-emerald-800 font-bold">${Number(a.bags_released || 0).toLocaleString()} bags</span>
-              <span>${Number(a.area_covered_ha || 0).toFixed(2)} ha</span>
-            </div>
-          </div>
-        `).join('');
-
-        box.innerHTML = `
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5 tabular-nums">
-            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div>
-                <span class="font-mono font-extrabold text-slate-900">${escapeHtml(batch.lot_number || lot)}</span>
-                <span class="text-slate-600">(${escapeHtml(batch.variety_code || '')} &bull; ${escapeHtml(batch.seed_class || '')})</span>
-              </div>
-              <div class="font-bold text-emerald-800">
-                Sent to ${areas.length} ${areas.length === 1 ? 'barangay' : 'barangays'} &bull; ${Number(data.total_bags_sent || 0).toLocaleString()} bags (${Number(data.total_area_ha || 0).toFixed(2)} ha)
-              </div>
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-              ${brgyListHtml}
-            </div>
-          </div>
-        `;
-      } catch (err) {
-        box.innerHTML = '<div class="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">Unable to reach api_batch_area_trace.php.</div>';
-      }
-    }
-
-    function renderAreaBatchTraceError(message) {
-      const out = document.getElementById('area-batch-trace-output');
-      if (!out) return;
-      out.innerHTML = `
-        <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">
-          ${escapeHtml(message)}
-        </div>
-      `;
-    }
-
-    function renderAreaBatchTraceLoading(label) {
-      const out = document.getElementById('area-batch-trace-output');
-      if (!out) return;
-      out.innerHTML = `
-        <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-4 text-xs font-medium text-slate-600">
-          Loading ${escapeHtml(label)}...
-        </div>
-      `;
-    }
-
-    async function runAreaSeedTrace() {
-      const select = document.getElementById('trace-barangay-select');
-      const barangayId = select ? select.value : '';
-      if (!barangayId) {
-        renderAreaBatchTraceError('Please choose a barangay first.');
-        return;
-      }
-
-      renderAreaBatchTraceLoading('barangay seed distribution breakdown');
-
-      try {
-        const res = await fetch(`api_batch_area_trace.php?barangay_id=${encodeURIComponent(barangayId)}`);
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          renderAreaBatchTraceError(data.error || 'Failed to load area distribution data.');
-          return;
-        }
-
-        const brgy = data.barangay || {};
-        const seeds = Array.isArray(data.seeds) ? data.seeds : [];
-        const feedback = Array.isArray(data.feedback) ? data.feedback : [];
-
-        const totalBags = seeds.reduce((sum, r) => sum + Number(r.bags_released || 0), 0);
-        const totalArea = seeds.reduce((sum, r) => sum + Number(r.area_covered_ha || 0), 0);
-
-        const seedRowsHtml = seeds.length
-          ? seeds.map((row) => `
-              <tr class="border-t border-slate-100 hover:bg-slate-50/80">
-                <td class="py-2.5 px-3 font-mono text-xs font-bold text-slate-900">${escapeHtml(row.lot_number)}</td>
-                <td class="py-2.5 px-3 text-xs font-semibold text-slate-800">${escapeHtml(row.variety_code)}</td>
-                <td class="py-2.5 px-3 text-xs text-slate-600">${escapeHtml(row.seed_class)}</td>
-                <td class="py-2.5 px-3 text-xs font-bold text-slate-900 text-right">${Number(row.bags_released || 0)}</td>
-                <td class="py-2.5 px-3 text-xs text-slate-700 text-right">${Number(row.area_covered_ha || 0).toFixed(2)} ha</td>
-                <td class="py-2.5 px-3 text-xs">
-                  <span class="px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-700">
-                    ${escapeHtml(row.batch_status || 'Unknown')}
-                  </span>
-                </td>
-                <td class="py-2.5 px-3 text-right">
-                  <button
-                    type="button"
-                    onclick="traceSpecificLot(${JSON.stringify(String(row.lot_number || ''))})"
-                    class="text-xs font-bold text-emerald-800 hover:underline cursor-pointer"
-                  >
-                    Trace Lot &rarr;
-                  </button>
-                </td>
-              </tr>
-            `).join('')
-          : `
-              <tr>
-                <td colspan="7" class="py-5 px-3 text-center text-xs text-slate-500">
-                  No seed distributions recorded for ${escapeHtml(brgy.barangay_name || 'this barangay')} yet.
-                </td>
-              </tr>
-            `;
-
-        const feedbackHtml = feedback.length
-          ? `
-              <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2">
-                <div class="text-xs font-bold uppercase tracking-wider text-amber-900">
-                  Field Feedback in ${escapeHtml(brgy.barangay_name)} (${feedback.length})
-                </div>
-                <div class="space-y-1.5">
-                  ${feedback.map((fb) => `
-                    <div class="bg-white rounded-lg border border-amber-200/80 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span class="font-mono font-bold text-slate-900">${escapeHtml(fb.report_code)}</span>
-                        <span class="text-slate-600">&bull; Lot <strong class="font-mono">${escapeHtml(fb.lot_number)}</strong> (${escapeHtml(fb.variety_code)})</span>
-                        <span class="text-slate-800">&bull; ${escapeHtml(fb.issue_type)}</span>
-                      </div>
-                      <span class="px-2 py-0.5 rounded-full font-bold bg-amber-100 text-amber-900">
-                        ${escapeHtml(fb.status)}
-                      </span>
-                    </div>
-                  `).join('')}
-                </div>
-              </div>
-            `
-          : '';
-
-        document.getElementById('area-batch-trace-output').innerHTML = `
-          <div class="space-y-3.5 tabular-nums">
-            <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 rounded-xl border border-slate-200 px-4 py-3">
-              <div>
-                <div class="text-sm font-extrabold text-slate-900">${escapeHtml(brgy.barangay_name)}</div>
-                <div class="text-xs text-slate-500">
-                  Dominant Ecosystem: <strong class="text-slate-700">${escapeHtml(brgy.dominant_ecosystem || 'N/A')}</strong>
-                  &bull; Rice Area: <strong class="text-slate-700">${Number(brgy.total_rice_ha || 0).toFixed(2)} ha</strong>
-                </div>
-              </div>
-              <div class="flex items-center gap-4 text-xs">
-                <div><span class="text-slate-500">Bags Distributed:</span> <strong class="text-slate-900">${totalBags}</strong></div>
-                <div><span class="text-slate-500">Area Covered:</span> <strong class="text-slate-900">${totalArea.toFixed(2)} ha</strong></div>
-              </div>
             </div>
 
-            <div class="overflow-x-auto rounded-xl border border-slate-200">
-              <table class="w-full text-left border-collapse">
-                <thead class="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  <tr>
-                    <th class="py-2.5 px-3">Lot Number</th>
-                    <th class="py-2.5 px-3">Variety</th>
-                    <th class="py-2.5 px-3">Class</th>
-                    <th class="py-2.5 px-3 text-right">Bags</th>
-                    <th class="py-2.5 px-3 text-right">Area</th>
-                    <th class="py-2.5 px-3">Batch Status</th>
-                    <th class="py-2.5 px-3 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody>${seedRowsHtml}</tbody>
-              </table>
+            <div id="recResultBox" class="p-4 rounded-xl bg-slate-50/80 border border-slate-200/80 space-y-3 text-xs">
+              <!-- Populated dynamically by JS -->
             </div>
-
-            ${feedbackHtml}
           </div>
-        `;
-      } catch (err) {
-        renderAreaBatchTraceError('Network or server error while loading area seed trace.');
-      }
-    }
 
-    function traceSpecificLot(lotNumber) {
-      const input = document.getElementById('trace-lot-input');
-      if (input) input.value = lotNumber;
-      runBatchInvestigationTrace();
-    }
-
-    async function runBatchInvestigationTrace() {
-      const input = document.getElementById('trace-lot-input');
-      const lotNumber = input ? input.value.trim() : '';
-      if (!lotNumber) {
-        renderAreaBatchTraceError('Please enter or select a seed lot number first.');
-        return;
-      }
-
-      renderAreaBatchTraceLoading(`batch investigation for ${lotNumber}`);
-
-      try {
-        const res = await fetch(`api_batch_area_trace.php?lot_number=${encodeURIComponent(lotNumber)}`);
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          renderAreaBatchTraceError(data.error || 'Failed to load batch investigation trace.');
-          return;
-        }
-
-        const batch = data.batch || {};
-        const areas = Array.isArray(data.affected_areas) ? data.affected_areas : [];
-        const reports = Array.isArray(data.feedback_reports) ? data.feedback_reports : [];
-        const tests = Array.isArray(data.viability_history) ? data.viability_history : [];
-
-        const areaRowsHtml = areas.length
-          ? areas.map((a) => `
-              <tr class="border-t border-slate-100">
-                <td class="py-2 px-3 text-xs font-bold text-slate-900">${escapeHtml(a.barangay_name)}</td>
-                <td class="py-2 px-3 text-xs text-slate-600">${escapeHtml(a.dominant_ecosystem || 'N/A')}</td>
-                <td class="py-2 px-3 text-xs text-slate-700 text-right">${Number(a.farmers_served || 0)}</td>
-                <td class="py-2 px-3 text-xs font-bold text-slate-900 text-right">${Number(a.bags_released || 0)}</td>
-                <td class="py-2 px-3 text-xs text-slate-700 text-right">${Number(a.area_covered_ha || 0).toFixed(2)} ha</td>
-              </tr>
-            `).join('')
-          : `
-              <tr>
-                <td colspan="5" class="py-4 px-3 text-center text-xs text-slate-500">
-                  No barangay distributions recorded yet for this lot.
-                </td>
-              </tr>
-            `;
-
-        const reportsHtml = reports.length
-          ? reports.map((r) => `
-              <div class="rounded-lg border border-slate-200 bg-white p-3 text-xs space-y-1">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="font-mono font-bold text-slate-900">${escapeHtml(r.report_code)} &mdash; ${escapeHtml(r.barangay_name)}</span>
-                  <span class="px-2 py-0.5 rounded-full font-bold bg-amber-100 text-amber-900">${escapeHtml(r.status)}</span>
-                </div>
-                <div class="text-slate-700">
-                  <strong>Issue:</strong> ${escapeHtml(r.issue_type)} &bull;
-                  <strong>Affected:</strong> ${Number(r.affected_bags || 0)} bags / ${Number(r.affected_area_ha || 0).toFixed(2)} ha &bull;
-                  <strong>Observed:</strong> ${escapeHtml(r.observation_date || 'N/A')}
-                </div>
-                <div class="text-slate-600">${escapeHtml(r.details || '')}</div>
-              </div>
-            `).join('')
-          : `<div class="text-xs text-slate-500">No barangay non-germination/field reports logged for this lot.</div>`;
-
-        const latestTest = tests.length ? tests[0] : null;
-        const germVal = batch.latest_germination_pct ?? latestTest?.germination_pct;
-        const moistVal = batch.latest_moisture_pct ?? latestTest?.moisture_content_pct;
-
-        document.getElementById('area-batch-trace-output').innerHTML = `
-          <div class="space-y-4 tabular-nums">
-            <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div class="text-xs font-bold uppercase tracking-wider text-slate-500">Seed Batch / Lot</div>
-                <div class="text-base font-extrabold text-slate-900 font-mono">
-                  ${escapeHtml(batch.lot_number)}
-                  <span class="font-sans text-xs font-semibold text-slate-600 ml-1">
-                    (${escapeHtml(batch.variety_code)} &bull; ${escapeHtml(batch.seed_class)})
-                  </span>
-                </div>
-                <div class="text-xs text-slate-500 mt-0.5">
-                  Warehouse: <strong class="text-slate-700">${escapeHtml(batch.warehouse_location || 'N/A')}</strong> &bull;
-                  Remaining: <strong class="text-slate-700">${Number(batch.bags_remaining || 0)}</strong> / ${Number(batch.bags_received || 0)} bags
-                </div>
-              </div>
-              <div class="flex flex-wrap items-center gap-3 text-xs">
-                <div class="bg-white border border-slate-200 rounded-lg px-3 py-2">
-                  <div class="text-slate-400 text-[10px] uppercase font-bold">Germination</div>
-                  <div class="font-bold text-slate-900">${germVal !== null && germVal !== undefined ? `${Number(germVal).toFixed(1)}%` : 'N/A'}</div>
-                </div>
-                <div class="bg-white border border-slate-200 rounded-lg px-3 py-2">
-                  <div class="text-slate-400 text-[10px] uppercase font-bold">Moisture</div>
-                  <div class="font-bold text-slate-900">${moistVal !== null && moistVal !== undefined ? `${Number(moistVal).toFixed(1)}%` : 'N/A'}</div>
-                </div>
-                <span class="px-2.5 py-1 rounded-full font-bold bg-emerald-100 text-emerald-900">
-                  ${escapeHtml(batch.viability_status || 'Unknown')}
+          <!-- RIGHT: RELEASE SEED DISTRIBUTION FORM -->
+          <div class="lg:col-span-7 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <i data-lucide="send" class="w-4 h-4 text-emerald-700"></i>
+                <span>Record Seed Distribution Release</span>
+              </h2>
+              <div class="flex items-center gap-1.5">
+                <span class="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200/80">
+                  FIFO Priority Active
+                </span>
+                <span class="px-2 py-0.5 text-[11px] font-medium rounded-md bg-slate-100 text-slate-600">
+                  &ge;85% Viable Only
                 </span>
               </div>
             </div>
 
-            <div>
-              <div class="text-xs font-bold uppercase tracking-wider text-slate-600 mb-2">
-                Barangays That Received This Batch (${areas.length})
+            <form method="POST" id="distributionForm" class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="create_distribution">
+              <input type="hidden" name="active_tab" value="distribution">
+
+              <!-- Farmer Selection + Quick Search -->
+              <div class="sm:col-span-2 space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <label for="distFarmerSelect" class="block text-xs font-semibold text-slate-600">RSBSA Registered Farmer (Active)</label>
+                  <input type="text"
+                         id="farmerQuickFilter"
+                         oninput="filterFarmerOptions()"
+                         placeholder="Quick filter farmer name or RSBSA..."
+                         class="w-56 px-2.5 py-1 text-xs border border-slate-200 rounded-md bg-slate-50/70 focus:bg-white focus:outline-none focus:border-emerald-700">
+                </div>
+                <select name="farmer_id" id="distFarmerSelect" onchange="onFarmerSelected()" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <option value="">-- Select Registered Farmer --</option>
+                  <?php foreach ($active_farmers_list as $f): ?>
+                    <option value="<?= (int)$f['id'] ?>"
+                            data-brgy-id="<?= (int)$f['barangay_id'] ?>"
+                            data-brgy-name="<?= htmlspecialchars($f['barangay_name']) ?>"
+                            data-eco="<?= htmlspecialchars($f['ecosystem_type']) ?>"
+                            data-area="<?= (float)$f['farm_area_ha'] ?>">
+                      <?= htmlspecialchars($f['rsbsa_number']) ?> — <?= htmlspecialchars($f['last_name'] . ', ' . $f['first_name']) ?> (<?= htmlspecialchars($f['barangay_name']) ?> | <?= htmlspecialchars($f['ecosystem_type']) ?> | <?= number_format((float)$f['farm_area_ha'], 2) ?> ha)
+                    </option>
+                  <?php endforeach; ?>
+                </select>
+
+                <!-- Synced Farmer Allocation & Cap Guidance Banner -->
+                <div id="farmerContextBanner" class="hidden p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/90 text-xs text-emerald-950 space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span id="farmerContextText"></span>
+                    <button type="button" onclick="applyRecommendedBagCap()" class="px-2.5 py-1 rounded-md bg-emerald-800 hover:bg-emerald-900 text-white text-[11px] font-semibold transition cursor-pointer">
+                      Apply Suggested Bags
+                    </button>
+                  </div>
+                  <p id="bagCapGuidanceText" class="text-[11px] text-emerald-800"></p>
+                </div>
               </div>
-              <div class="overflow-x-auto rounded-xl border border-slate-200">
-                <table class="w-full text-left border-collapse">
-                  <thead class="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    <tr>
-                      <th class="py-2 px-3">Barangay</th>
-                      <th class="py-2 px-3">Ecosystem</th>
-                      <th class="py-2 px-3 text-right">Farmers</th>
-                      <th class="py-2 px-3 text-right">Bags Released</th>
-                      <th class="py-2 px-3 text-right">Area Covered</th>
+
+              <!-- Viable Seed Lot Selection + Quick Lot Filter -->
+              <div class="sm:col-span-2 space-y-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="distLotSelect" class="block text-xs font-semibold text-slate-600">Viable Seed Lot (Ordered by Earliest Retest Due / FIFO)</label>
+                  <div class="flex items-center gap-2 text-[11px]">
+                    <label class="inline-flex items-center gap-1.5 text-slate-600 font-medium cursor-pointer select-none">
+                      <input type="checkbox" id="recommendedLotsOnlyToggle" onchange="filterLotOptions()" class="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600/30">
+                      <span>Recommended varieties only</span>
+                    </label>
+                    <input type="text"
+                           id="lotQuickFilter"
+                           oninput="filterLotOptions()"
+                           placeholder="Filter lot or variety..."
+                           class="w-40 px-2 py-1 text-xs border border-slate-200 rounded-md bg-slate-50/70 focus:bg-white focus:outline-none focus:border-emerald-700">
+                  </div>
+                </div>
+
+                <select name="seed_lot_id" id="distLotSelect" onchange="onFarmerOrLotChange()" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <?php if (empty($viableLotsOnly)): ?>
+                    <option value="">No viable seed lots currently in stock</option>
+                  <?php else: foreach ($viableLotsOnly as $idx => $sl):
+                    $fifoTag = ($idx === 0) ? '[FIFO FIRST] ' : '';
+                  ?>
+                    <option value="<?= (int)$sl['id'] ?>"
+                            data-avail="<?= (int)$sl['available_bags'] ?>"
+                            data-weight="<?= (float)$sl['bag_weight_kg'] ?>"
+                            data-cost="<?= (float)$sl['unit_cost_php'] ?>"
+                            data-variety="<?= htmlspecialchars($sl['variety_name']) ?>"
+                            data-seed-type="<?= htmlspecialchars($sl['seed_type']) ?>"
+                            data-viab="<?= (float)$sl['viability_percentage'] ?>"
+                            data-due="<?= htmlspecialchars((string)$sl['next_test_due_date']) ?>"
+                            data-fifo="<?= $idx === 0 ? '1' : '0' ?>">
+                      <?= $fifoTag ?><?= htmlspecialchars($sl['lot_number']) ?> — <?= htmlspecialchars($sl['variety_name']) ?> (<?= (int)$sl['available_bags'] ?> bags &bull; <?= (float)$sl['bag_weight_kg'] ?>kg &bull; <?= number_format((float)$sl['viability_percentage'], 1) ?>% germ. &bull; Due <?= htmlspecialchars((string)$sl['next_test_due_date']) ?>)
+                    </option>
+                  <?php endforeach; endif; ?>
+                </select>
+
+                <!-- Lot FIFO / Viability & Ecosystem Suitability Feedback -->
+                <div id="lotMetaStrip" class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1"></div>
+                <p id="suitabilityWarning" class="hidden text-xs font-medium text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2"></p>
+                <p id="capOverWarning" class="hidden text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"></p>
+              </div>
+
+              <div>
+                <label for="bagsReleasedInput" class="block text-xs font-semibold text-slate-600 mb-1">Bags to Release</label>
+                <input type="number" name="bags_released" id="bagsReleasedInput" oninput="onFarmerOrLotChange()" min="1" value="2" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+
+              <div>
+                <label for="dateDistributedInput" class="block text-xs font-semibold text-slate-600 mb-1">Date Distributed</label>
+                <input type="date" name="date_distributed" id="dateDistributedInput" value="<?= date('Y-m-d') ?>" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+
+              <div>
+                <label for="croppingSeasonSelect" class="block text-xs font-semibold text-slate-600 mb-1">
+                  Cropping Season <span class="text-[10px] font-normal text-emerald-700">(Auto-detected)</span>
+                </label>
+                <select name="cropping_season" id="croppingSeasonSelect" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <option value="Wet Season" <?= $defaultSeason === 'Wet Season' ? 'selected' : '' ?>>Wet Season (May – Oct)</option>
+                  <option value="Dry Season" <?= $defaultSeason === 'Dry Season' ? 'selected' : '' ?>>Dry Season (Nov – Apr)</option>
+                </select>
+              </div>
+
+              <div>
+                <label for="croppingYearInput" class="block text-xs font-semibold text-slate-600 mb-1">Cropping Year</label>
+                <input type="number" name="cropping_year" id="croppingYearInput" value="<?= date('Y') ?>" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+
+              <!-- Live Release Valuation & Stock Summary Strip -->
+              <div class="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200/90 grid grid-cols-3 gap-2 text-xs">
+                <div>
+                  <span class="block text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Total Weight</span>
+                  <strong id="estWeightText" class="text-sm text-slate-900">0.00 kg</strong>
+                </div>
+                <div>
+                  <span class="block text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Subsidy Value</span>
+                  <strong id="estValueText" class="text-sm text-emerald-800">₱0.00</strong>
+                </div>
+                <div>
+                  <span class="block text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Remaining Stock</span>
+                  <strong id="remStockText" class="text-sm text-slate-900">—</strong>
+                </div>
+              </div>
+
+              <div class="sm:col-span-2 pt-1">
+                <button type="submit" id="releaseSubmitBtn" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">
+                  Confirm &amp; Release Seeds
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- =====================================================================
+           TAB 4: LOT NUMBER & BARANGAY TRACEABILITY
+      ====================================================================== -->
+      <section id="tab-traceability" class="tab-panel space-y-4">
+        <?php
+          $traceBarangays = array_values(array_unique(array_filter(array_map(
+              fn($d) => $d['barangay_name'] ?? '',
+              $distributions_list
+          ))));
+          sort($traceBarangays);
+
+          $traceVarieties = array_values(array_unique(array_filter(array_map(
+              fn($d) => $d['variety_name'] ?? '',
+              $distributions_list
+          ))));
+          sort($traceVarieties);
+
+          $lotLookupMap = [];
+          foreach ($seed_lots_list as $sl) {
+              $lotLookupMap[$sl['lot_number']] = [
+                  'lot_number'           => $sl['lot_number'],
+                  'variety_name'         => $sl['variety_name'],
+                  'seed_type'            => $sl['seed_type'],
+                  'source_supplier'      => $sl['source_supplier'] ?? 'DA-RFO V',
+                  'total_bags_received'  => (int)($sl['total_bags_received'] ?? 0),
+                  'available_bags'       => (int)($sl['available_bags'] ?? 0),
+                  'bag_weight_kg'        => (float)($sl['bag_weight_kg'] ?? 20),
+                  'unit_cost_php'        => (float)($sl['unit_cost_php'] ?? 0),
+                  'viability_percentage' => (float)($sl['viability_percentage'] ?? 0),
+                  'viability_status'     => $sl['viability_status'] ?? 'Viable',
+                  'date_received'        => $sl['date_received'] ?? '',
+                  'last_tested_date'     => $sl['last_tested_date'] ?? '',
+                  'next_test_due_date'   => $sl['next_test_due_date'] ?? '',
+              ];
+          }
+        ?>
+
+        <!-- Header & Multi-Facet Filter Bar -->
+        <div class="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-sm font-bold text-slate-900">End-to-End Seed Lot Traceability</h2>
+              <p class="text-xs text-slate-500">Trace seed lots from source &amp; viability status to RSBSA farmer releases across Labo's 52 barangays</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button type="button"
+                      onclick="exportTraceabilityCsv()"
+                      class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition cursor-pointer">
+                <i data-lucide="download" class="w-3.5 h-3.5 text-emerald-700"></i>
+                <span>Export CSV</span>
+              </button>
+              <button type="button"
+                      onclick="resetTraceFilters()"
+                      class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 transition cursor-pointer">
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-slate-100 text-xs">
+            <div class="sm:col-span-5">
+              <input type="text"
+                     id="traceSearch"
+                     oninput="filterTraceTable()"
+                     placeholder="Search Release Code, Lot #, Barangay, Farmer, or RSBSA..."
+                     class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+            </div>
+            <div class="sm:col-span-3">
+              <select id="traceBarangayFilter"
+                      onchange="filterTraceTable()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <option value="ALL">All Barangays</option>
+                <?php foreach ($traceBarangays as $tb): ?>
+                  <option value="<?= htmlspecialchars(strtolower($tb)) ?>"><?= htmlspecialchars($tb) ?></option>
+                <?php endforeach; ?>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <select id="traceVarietyFilter"
+                      onchange="filterTraceTable()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <option value="ALL">All Varieties</option>
+                <?php foreach ($traceVarieties as $tv): ?>
+                  <option value="<?= htmlspecialchars(strtolower($tv)) ?>"><?= htmlspecialchars($tv) ?></option>
+                <?php endforeach; ?>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <select id="traceSeasonFilter"
+                      onchange="filterTraceTable()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <option value="ALL">All Seasons</option>
+                <option value="wet season">Wet Season</option>
+                <option value="dry season">Dry Season</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Totals Strip for Filtered Rows -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div class="bg-white px-4 py-3 rounded-xl border border-slate-200/90 shadow-2xs">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Matching Releases</span>
+            <p id="traceCountSummary" class="text-base font-bold text-slate-900 mt-0.5">0</p>
+          </div>
+          <div class="bg-white px-4 py-3 rounded-xl border border-slate-200/90 shadow-2xs">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Bags Released</span>
+            <p id="traceBagsSummary" class="text-base font-bold text-emerald-800 mt-0.5">0 bags</p>
+          </div>
+          <div class="bg-white px-4 py-3 rounded-xl border border-slate-200/90 shadow-2xs">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Seed Weight</span>
+            <p id="traceWeightSummary" class="text-base font-bold text-slate-900 mt-0.5">0.00 kg</p>
+          </div>
+          <div class="bg-white px-4 py-3 rounded-xl border border-slate-200/90 shadow-2xs">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Subsidy Value</span>
+            <p id="traceValueSummary" class="text-base font-bold text-emerald-800 mt-0.5">₱0.00</p>
+          </div>
+        </div>
+
+        <!-- Traceability Table -->
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <div class="overflow-x-auto">
+            <table id="traceTable" class="w-full text-left text-xs">
+              <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                <tr>
+                  <th class="py-3 px-4">Release &amp; Season</th>
+                  <th class="py-3 px-4">Lot Number</th>
+                  <th class="py-3 px-4">Variety</th>
+                  <th class="py-3 px-4">Barangay</th>
+                  <th class="py-3 px-4">RSBSA Farmer</th>
+                  <th class="py-3 px-4">Bags / Weight</th>
+                  <th class="py-3 px-4 text-right">Value (PHP)</th>
+                  <th class="py-3 px-4">Date &amp; Status</th>
+                  <th class="py-3 px-4 text-right">Slip</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <?php if (empty($distributions_list)): ?>
+                  <tr id="traceEmptyRow"><td colspan="9" class="py-8 text-center text-slate-400">No seed distributions recorded yet.</td></tr>
+                <?php else: foreach ($distributions_list as $d):
+                  $bagsVal    = (int)($d['bags_released'] ?? 0);
+                  $weightVal  = (float)($d['total_weight_kg'] ?? 0);
+                  $costVal    = (float)($d['total_financial_value_php'] ?? 0);
+                  $seasonRaw  = (string)($d['cropping_season'] ?? '');
+                  $seasonVal  = strtolower($seasonRaw);
+                  $yearRaw    = (string)($d['cropping_year'] ?? '');
+                  $statusRaw  = (string)($d['status'] ?? 'Released');
+                  $brgyRaw    = (string)($d['barangay_name'] ?? '');
+                  $brgyVal    = strtolower($brgyRaw);
+                  $varRaw     = (string)($d['variety_name'] ?? '');
+                  $varVal     = strtolower($varRaw);
+                  $seedType   = (string)($d['seed_type'] ?? '');
+                  $lotNumRaw  = (string)($d['lot_number'] ?? '');
+                  $relCodeRaw = (string)($d['distribution_code'] ?? '');
+                  $farmerRaw  = (string)($d['farmer_name'] ?? '');
+                  $rsbsaRaw   = (string)($d['rsbsa_number'] ?? '');
+                  $dateRaw    = (string)($d['date_distributed'] ?? '');
+
+                  $statusBadge = match($statusRaw) {
+                    'Released'  => 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+                    'Cancelled' => 'bg-rose-100 text-rose-800 border border-rose-200',
+                    default     => 'bg-slate-100 text-slate-700 border border-slate-200'
+                  };
+
+                  $rowPayloadJson = htmlspecialchars(json_encode([
+                    'release_code' => $relCodeRaw,
+                    'lot_number'   => $lotNumRaw,
+                    'variety'      => $varRaw,
+                    'seed_type'    => $seedType,
+                    'barangay'     => $brgyRaw,
+                    'farmer'       => $farmerRaw,
+                    'rsbsa'        => $rsbsaRaw,
+                    'bags'         => $bagsVal,
+                    'weight_kg'    => $weightVal,
+                    'value_php'    => $costVal,
+                    'season'       => trim($seasonRaw . ' ' . $yearRaw),
+                    'date'         => $dateRaw,
+                    'status'       => $statusRaw,
+                  ]), ENT_QUOTES, 'UTF-8');
+                ?>
+                  <tr class="trace-row hover:bg-slate-50/80 transition"
+                      data-bags="<?= $bagsVal ?>"
+                      data-weight="<?= $weightVal ?>"
+                      data-cost="<?= $costVal ?>"
+                      data-barangay="<?= htmlspecialchars($brgyVal, ENT_QUOTES, 'UTF-8') ?>"
+                      data-variety="<?= htmlspecialchars($varVal, ENT_QUOTES, 'UTF-8') ?>"
+                      data-season="<?= htmlspecialchars($seasonVal, ENT_QUOTES, 'UTF-8') ?>"
+                      data-release-code="<?= htmlspecialchars($relCodeRaw, ENT_QUOTES, 'UTF-8') ?>"
+                      data-lot-number="<?= htmlspecialchars($lotNumRaw, ENT_QUOTES, 'UTF-8') ?>"
+                      data-farmer="<?= htmlspecialchars($farmerRaw, ENT_QUOTES, 'UTF-8') ?>"
+                      data-rsbsa="<?= htmlspecialchars($rsbsaRaw, ENT_QUOTES, 'UTF-8') ?>"
+                      data-season-label="<?= htmlspecialchars(trim($seasonRaw . ' ' . $yearRaw), ENT_QUOTES, 'UTF-8') ?>"
+                      data-status="<?= htmlspecialchars($statusRaw, ENT_QUOTES, 'UTF-8') ?>"
+                      data-date="<?= htmlspecialchars($dateRaw, ENT_QUOTES, 'UTF-8') ?>">
+                    <td class="py-3 px-4 font-bold text-emerald-800 whitespace-nowrap">
+                      <?= htmlspecialchars($relCodeRaw) ?>
+                      <?php if ($seasonRaw !== '' || $yearRaw !== ''): ?>
+                        <span class="block text-[10px] font-semibold text-slate-500"><?= htmlspecialchars(trim($seasonRaw . ' ' . $yearRaw)) ?></span>
+                      <?php endif; ?>
+                    </td>
+                    <td class="py-3 px-4 font-semibold whitespace-nowrap">
+                      <button type="button"
+                              data-lot="<?= htmlspecialchars($lotNumRaw, ENT_QUOTES, 'UTF-8') ?>"
+                              onclick="openLotTraceModal(this.dataset.lot)"
+                              title="Inspect Lot Chain-of-Custody & Viability"
+                              class="inline-flex items-center gap-1 text-slate-900 hover:text-emerald-800 underline decoration-slate-300 hover:decoration-emerald-700 cursor-pointer">
+                        <span><?= htmlspecialchars($lotNumRaw) ?></span>
+                        <i data-lucide="arrow-up-right" class="w-3 h-3 text-slate-400"></i>
+                      </button>
+                    </td>
+                    <td class="py-3 px-4">
+                      <span class="font-medium text-slate-800"><?= htmlspecialchars($varRaw) ?></span>
+                      <?php if ($seedType !== ''): ?>
+                        <span class="block text-[10px] text-slate-400"><?= htmlspecialchars($seedType) ?></span>
+                      <?php endif; ?>
+                    </td>
+                    <td class="py-3 px-4 whitespace-nowrap font-medium text-slate-700"><?= htmlspecialchars($brgyRaw) ?></td>
+                    <td class="py-3 px-4">
+                      <span class="font-medium text-slate-800"><?= htmlspecialchars($farmerRaw) ?></span>
+                      <span class="block text-[11px] text-slate-400"><?= htmlspecialchars($rsbsaRaw) ?></span>
+                    </td>
+                    <td class="py-3 px-4 whitespace-nowrap font-medium"><?= $bagsVal ?> bags <span class="text-slate-400">(<?= number_format($weightVal, 0) ?> kg)</span></td>
+                    <td class="py-3 px-4 text-right font-semibold text-slate-900 whitespace-nowrap">₱<?= number_format($costVal, 2) ?></td>
+                    <td class="py-3 px-4 whitespace-nowrap">
+                      <span class="text-slate-700 block"><?= htmlspecialchars($dateRaw) ?></span>
+                      <span class="inline-block mt-0.5 px-2 py-0.5 text-[10px] font-bold rounded-full <?= $statusBadge ?>"><?= htmlspecialchars($statusRaw) ?></span>
+                    </td>
+                    <td class="py-3 px-4 text-right whitespace-nowrap">
+                      <button type="button"
+                              onclick='printTraceRowSlip(<?= $rowPayloadJson ?>)'
+                              title="Print Release Acknowledgment Slip"
+                              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-emerald-50 hover:border-emerald-700 hover:text-emerald-900 text-slate-700 font-semibold transition cursor-pointer">
+                        <i data-lucide="printer" class="w-3 h-3"></i>
+                        <span>Slip</span>
+                      </button>
+                      <?php if ($statusRaw === 'Released'): ?>
+                      <form method="POST" class="inline" onsubmit="return confirm('Cancel release <?= htmlspecialchars($relCodeRaw, ENT_QUOTES) ?>? The bags will be returned to the lot stock.')">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                        <input type="hidden" name="action" value="cancel_distribution">
+                        <input type="hidden" name="distribution_id" value="<?= (int)$d['id'] ?>">
+                        <button type="submit" title="Cancel release" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 bg-white hover:bg-red-50 hover:border-red-500 text-red-700 font-semibold transition cursor-pointer">
+                          <i data-lucide="undo-2" class="w-3 h-3"></i><span>Cancel</span>
+                        </button>
+                      </form>
+                      <?php endif; ?>
+                    </td>
+                  </tr>
+                <?php endforeach; endif; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- =====================================================================
+           TAB 5: FARMER FEEDBACK & FIELD MONITORING REVIEW
+      ====================================================================== -->
+      <section id="tab-feedback" class="tab-panel space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs">
+            <h2 class="text-sm font-bold text-slate-900 mb-4">Log Farmer Field Feedback</h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="add_feedback">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Distribution Reference</label>
+                <select name="distribution_id" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <?php foreach ($distributions_list as $d): if ($d['status'] === 'Cancelled') continue; ?>
+                    <option value="<?= (int)$d['id'] ?>"><?= htmlspecialchars($d['distribution_code']) ?> — <?= htmlspecialchars($d['farmer_name']) ?> (<?= htmlspecialchars($d['lot_number']) ?>)</option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Field Germination Performance</label>
+                <select name="field_germination_rating" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <option value="Excellent">Excellent</option>
+                  <option value="Good" selected>Good</option>
+                  <option value="Fair">Fair</option>
+                  <option value="Poor">Poor (Triggers Alert)</option>
+                </select>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Crop Stage</label>
+                  <select name="crop_stage" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50">
+                    <option>Seedling</option><option>Vegetative</option><option>Reproductive</option><option>Ripening</option><option selected>Harvest</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Observation Date</label>
+                  <input type="date" name="observation_date" max="<?= date('Y-m-d') ?>" value="<?= date('Y-m-d') ?>" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50">
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Harvest Yield (Cavans)</label>
+                <input type="number" step="0.01" name="harvest_yield_cavans" placeholder="Optional" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Pest / Disease Observed</label>
+                <input type="text" name="pest_disease_observed" placeholder="None / Tungro / Stem borer..." class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Field Notes</label>
+                <textarea name="feedback_notes" rows="2" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700"></textarea>
+              </div>
+              <button type="submit" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Save Feedback</button>
+            </form>
+          </div>
+
+          <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100">
+              <h2 class="text-sm font-bold text-slate-900">Field Monitoring &amp; Farmer Feedback Logs</h2>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                  <tr>
+                    <th class="py-3 px-4">Farmer / Barangay</th>
+                    <th class="py-3 px-4">Lot &amp; Variety</th>
+                    <th class="py-3 px-4">Germination</th>
+                    <th class="py-3 px-4">Yield (Cavans)</th>
+                    <th class="py-3 px-4">Pest / Remarks</th>
+                    <th class="py-3 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  <?php if (empty($feedbacks_list)): ?>
+                    <tr><td colspan="6" class="py-8 text-center text-slate-400">No farmer feedback submitted yet.</td></tr>
+                  <?php else: foreach ($feedbacks_list as $fb): ?>
+                    <tr class="hover:bg-slate-50/80 transition">
+                      <td class="py-3 px-4 font-semibold"><?= htmlspecialchars($fb['farmer_name']) ?><br><span class="text-slate-400 font-normal"><?= htmlspecialchars($fb['barangay_name']) ?></span></td>
+                      <td class="py-3 px-4"><?= htmlspecialchars($fb['lot_number']) ?><br><span class="text-slate-500"><?= htmlspecialchars($fb['variety_name']) ?></span></td>
+                      <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-full font-semibold <?= $fb['field_germination_rating']==='Poor'?'bg-red-100 text-red-700':'bg-emerald-100 text-emerald-800' ?>"><?= htmlspecialchars($fb['field_germination_rating']) ?></span></td>
+                      <td class="py-3 px-4 font-bold"><?= htmlspecialchars((string)($fb['harvest_yield_cavans'] ?? '—')) ?></td>
+                      <td class="py-3 px-4"><?= htmlspecialchars($fb['pest_disease_observed'] ?: 'None') ?> — <?= htmlspecialchars((string)$fb['feedback_notes']) ?></td>
+                      <td class="py-3 px-4 text-right">
+                        <form method="POST" onsubmit="return confirm('Delete this feedback record?')">
+                          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                          <input type="hidden" name="action" value="delete_feedback">
+                          <input type="hidden" name="feedback_id" value="<?= (int)$fb['id'] ?>">
+                          <button type="submit" class="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 font-semibold cursor-pointer">Delete</button>
+                        </form>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>${areaRowsHtml}</tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
-              <div class="text-xs font-bold uppercase tracking-wider text-slate-700">
-                Linked Field Feedback Reports (${reports.length})
-              </div>
-              <div class="space-y-2">${reportsHtml}</div>
+                  <?php endforeach; endif; ?>
+                </tbody>
+              </table>
             </div>
           </div>
-        `;
-      } catch (err) {
-        renderAreaBatchTraceError('Network or server error while tracing seed batch.');
-      }
-    }
+        </div>
+      </section>
 
-    function clearTrace() {
-      const input = document.getElementById('trace-input');
-      const out = document.getElementById('trace-results');
-      if (input) input.value = '';
-      if (out) out.innerHTML = '<p class="text-xs text-slate-400 italic">Enter a search query above to inspect seed distribution and lot lineage.</p>';
-    }
+      <!-- =====================================================================
+           TAB 6: RSBSA FARMER REGISTRY (FULL CRUD)
+      ====================================================================== -->
+      <section id="tab-farmers" class="tab-panel space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <!-- CREATE -->
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs self-start">
+            <h2 class="text-sm font-bold text-slate-900 mb-4">Register RSBSA Farmer</h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="add_farmer">
+              <input type="hidden" name="active_tab" value="farmers">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">RSBSA Reference Number</label>
+                <input type="text" name="rsbsa_number" required placeholder="05-16-06-XXX-XXXXXX" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">First Name</label>
+                  <input type="text" name="first_name" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Last Name</label>
+                  <input type="text" name="last_name" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+              </div>
+              <input type="hidden" name="middle_name" value="">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Barangay</label>
+                <select name="barangay_id" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <?php foreach ($barangays_list as $b): ?>
+                    <option value="<?= (int)$b['id'] ?>">#<?= (int)$b['brgy_number'] ?> — <?= htmlspecialchars($b['name']) ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Farmer Association</label>
+                <select name="association_id" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <option value="">Independent / Unaffiliated</option>
+                  <?php foreach ($associations_list as $a): ?>
+                    <option value="<?= (int)$a['id'] ?>">Cluster <?= (int)$a['cluster_number'] ?> — <?= htmlspecialchars($a['name']) ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Farm Area (ha)</label>
+                  <input type="number" step="0.01" min="0" name="farm_area_ha" required value="1.00" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Ecosystem</label>
+                  <select name="ecosystem_type" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                    <option value="Irrigated">Irrigated</option>
+                    <option value="Rainfed-Lowland">Rainfed-Lowland</option>
+                    <option value="Rainfed-Upland">Rainfed-Upland</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Contact Number</label>
+                <input type="text" name="contact_number" placeholder="09XXXXXXXXX" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <button type="submit" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Add RSBSA Farmer</button>
+            </form>
+          </div>
 
-    async function runTrace() {
-      const input = document.getElementById('trace-input');
-      const out = document.getElementById('trace-results');
-      const q = input ? input.value.trim() : '';
-      if (!q || !out) return;
+          <!-- READ / UPDATE / DELETE -->
+          <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-bold text-slate-900">RSBSA Farmer Directory</h2>
+                <p class="text-xs text-slate-500 mt-0.5"><span id="farmerDirCount"><?= count($farmers_list) ?></span> of <?= count($farmers_list) ?> farmer(s) shown</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <input type="text"
+                       id="farmerDirSearch"
+                       oninput="filterFarmerDirectory()"
+                       placeholder="Search name, RSBSA, barangay..."
+                       class="flex-1 sm:w-60 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <select id="farmerDirStatus"
+                        onchange="filterFarmerDirectory()"
+                        class="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                  <option value="ALL">All Status</option>
+                  <option value="active">Active</option>
+                  <option value="inactive">Inactive</option>
+                </select>
+              </div>
+            </div>
+            <div class="overflow-x-auto">
+              <table id="farmerDirTable" class="w-full text-left text-xs">
+                <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                  <tr>
+                    <th class="py-3 px-4">RSBSA No.</th>
+                    <th class="py-3 px-4">Farmer Name</th>
+                    <th class="py-3 px-4">Barangay</th>
+                    <th class="py-3 px-4">Association</th>
+                    <th class="py-3 px-4">Area / Ecosystem</th>
+                    <th class="py-3 px-4">Status</th>
+                    <th class="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  <?php if (empty($farmers_list)): ?>
+                    <tr><td colspan="7" class="py-8 text-center text-slate-400">No individual RSBSA farmers encoded yet.</td></tr>
+                  <?php else: foreach ($farmers_list as $f):
+                    $isActiveFarmer = ((int)$f['is_active'] === 1);
+                  ?>
+                    <tr class="farmer-row hover:bg-slate-50/80 transition" data-status="<?= $isActiveFarmer ? 'active' : 'inactive' ?>">
+                      <td class="py-3 px-4 font-bold text-slate-900"><?= htmlspecialchars($f['rsbsa_number']) ?></td>
+                      <td class="py-3 px-4">
+                        <?= htmlspecialchars($f['last_name'] . ', ' . $f['first_name']) ?>
+                        <?php if (!empty($f['contact_number'])): ?>
+                          <span class="block text-[11px] text-slate-400"><?= htmlspecialchars($f['contact_number']) ?></span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="py-3 px-4"><?= htmlspecialchars($f['barangay_name']) ?></td>
+                      <td class="py-3 px-4"><?= htmlspecialchars($f['association_name'] ?? 'Independent') ?></td>
+                      <td class="py-3 px-4"><?= htmlspecialchars((string)$f['farm_area_ha']) ?> ha &bull; <?= htmlspecialchars($f['ecosystem_type']) ?></td>
+                      <td class="py-3 px-4">
+                        <span class="px-2 py-0.5 rounded-full font-semibold <?= $isActiveFarmer ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600' ?>">
+                          <?= $isActiveFarmer ? 'Active' : 'Inactive' ?>
+                        </span>
+                      </td>
+                      <td class="py-3 px-4 text-right whitespace-nowrap">
+                        <button type="button"
+                                onclick="openEditFarmer(this)"
+                                data-id="<?= (int)$f['id'] ?>"
+                                data-rsbsa="<?= htmlspecialchars($f['rsbsa_number'], ENT_QUOTES) ?>"
+                                data-first="<?= htmlspecialchars($f['first_name'], ENT_QUOTES) ?>"
+                                data-middle="<?= htmlspecialchars((string)($f['middle_name'] ?? ''), ENT_QUOTES) ?>"
+                                data-last="<?= htmlspecialchars($f['last_name'], ENT_QUOTES) ?>"
+                                data-brgy="<?= (int)$f['barangay_id'] ?>"
+                                data-assoc="<?= (int)($f['association_id'] ?? 0) ?>"
+                                data-area="<?= htmlspecialchars((string)$f['farm_area_ha'], ENT_QUOTES) ?>"
+                                data-eco="<?= htmlspecialchars($f['ecosystem_type'], ENT_QUOTES) ?>"
+                                data-contact="<?= htmlspecialchars((string)($f['contact_number'] ?? ''), ENT_QUOTES) ?>"
+                                title="Edit farmer"
+                                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-emerald-50 hover:border-emerald-700 hover:text-emerald-900 text-slate-700 font-semibold transition cursor-pointer">
+                          <i data-lucide="pencil" class="w-3 h-3"></i><span>Edit</span>
+                        </button>
+                        <form method="POST" class="inline">
+                          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                          <input type="hidden" name="action" value="toggle_farmer_status">
+                          <input type="hidden" name="active_tab" value="farmers">
+                          <input type="hidden" name="farmer_id" value="<?= (int)$f['id'] ?>">
+                          <button type="submit"
+                                  title="<?= $isActiveFarmer ? 'Deactivate farmer' : 'Activate farmer' ?>"
+                                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-amber-50 hover:border-amber-500 hover:text-amber-800 text-slate-700 font-semibold transition cursor-pointer">
+                            <i data-lucide="<?= $isActiveFarmer ? 'user-x' : 'user-check' ?>" class="w-3 h-3"></i>
+                            <span><?= $isActiveFarmer ? 'Deactivate' : 'Activate' ?></span>
+                          </button>
+                        </form>
+                        <button type="button"
+                                onclick="openDeleteFarmer(this)"
+                                data-id="<?= (int)$f['id'] ?>"
+                                data-name="<?= htmlspecialchars($f['last_name'] . ', ' . $f['first_name'], ENT_QUOTES) ?>"
+                                data-rsbsa="<?= htmlspecialchars($f['rsbsa_number'], ENT_QUOTES) ?>"
+                                title="Delete farmer"
+                                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 bg-white hover:bg-red-50 hover:border-red-500 text-red-700 font-semibold transition cursor-pointer">
+                          <i data-lucide="trash-2" class="w-3 h-3"></i><span>Delete</span>
+                        </button>
+                      </td>
+                    </tr>
+                  <?php endforeach; endif; ?>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
 
-      out.innerHTML = '<div class="text-xs text-slate-500">Searching records...</div>';
-      try {
-        const res = await fetch(`api_admin_command.php?action=trace&q=${encodeURIComponent(q)}`);
-        const data = await res.json();
-        const rows = Array.isArray(data.results) ? data.results : [];
-        if (!rows.length) {
-          out.innerHTML = '<div class="text-xs text-slate-500">No matching distribution or lot records found.</div>';
-          return;
-        }
-        out.innerHTML = rows.map((r) => `
-          <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 text-xs flex flex-wrap items-center justify-between gap-2 tabular-nums">
+      <!-- =====================================================================
+           TAB 7: FINANCIAL & STATUS REPORTS
+      ====================================================================== -->
+      <section id="tab-reports" class="tab-panel space-y-5">
+        <?php
+          $rep_total_irr = $rep_total_low = $rep_total_upl = $rep_total_ha = $rep_total_wt = $rep_total_cost = 0.0;
+          $rep_total_srv = $rep_total_bags = 0;
+          foreach ($report_rows as $r) {
+              $rep_total_irr  += (float)$r['irrigated_ha'];
+              $rep_total_low  += (float)$r['rainfed_lowland_ha'];
+              $rep_total_upl  += (float)$r['rainfed_upland_ha'];
+              $rep_total_ha   += (float)$r['total_ha'];
+              $rep_total_srv  += (int)$r['total_farmers_served'];
+              $rep_total_bags += (int)$r['total_bags_distributed'];
+              $rep_total_wt   += (float)$r['total_weight_kg'];
+              $rep_total_cost += (float)$r['total_cost_php'];
+          }
+          $rep_avg_cost_per_bag = $rep_total_bags > 0 ? $rep_total_cost / $rep_total_bags : 0.0;
+          $periodLabel = ($rep_season !== '' ? $rep_season : 'All Seasons') . ' / ' . ($rep_year > 0 ? 'CY ' . $rep_year : 'All Years');
+          $repCode = 'RPT-OMAG-FIN-' . date('Ymd-His');
+        ?>
+
+        <!-- Screen-only controls -->
+        <div class="no-print bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <span class="font-mono font-bold text-slate-900">${escapeHtml(r.distribution_code || r.lot_number || 'Record')}</span>
-              <span class="text-slate-700">&bull; Lot <strong class="font-mono">${escapeHtml(r.lot_number || '')}</strong></span>
-              <span class="text-slate-600">&bull; ${escapeHtml(r.farmer_name || r.rsbsa_number || '')}</span>
+              <h2 class="text-sm font-bold text-slate-900">Financial &amp; Distribution Status Report</h2>
+              <p class="text-xs text-slate-500">Choose a reporting period, filter rows, then print or export.</p>
             </div>
-            <div class="text-slate-700 font-semibold">${Number(r.bags_released || 0)} bags &bull; ${Number(r.area_covered_ha || 0).toFixed(2)} ha</div>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="exportFinancialReportCsv()" class="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"><i data-lucide="download" class="w-3.5 h-3.5 text-emerald-700"></i><span>Export CSV</span></button>
+              <button type="button" onclick="window.print()" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-lg cursor-pointer"><i data-lucide="printer" class="w-3.5 h-3.5"></i><span>Print / Save as PDF</span></button>
+            </div>
           </div>
-        `).join('');
-      } catch (e) {
-        out.innerHTML = '<div class="text-xs text-red-600">Trace lookup failed.</div>';
-      }
-    }
 
-    function resolveUnitCost(row) {
-      const explicit = Number(row.unit_cost || row.unit_cost_php || 0);
-      if (explicit > 0) return explicit;
-      const seedClass = String(row.seed_class || '').toLowerCase();
-      return seedClass.includes('hybrid') ? 5000 : 1280;
-    }
+          <form method="GET" class="flex flex-wrap items-end gap-2.5 pt-2.5 border-t border-slate-100 text-xs">
+            <input type="hidden" name="tab" value="reports">
+            <div>
+              <label class="block font-semibold text-slate-600 mb-1">Cropping Year</label>
+              <select name="rep_year" class="px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70">
+                <option value="0">All Years</option>
+                <?php foreach ($rep_years as $y): ?><option value="<?= (int)$y ?>" <?= $rep_year === (int)$y ? 'selected' : '' ?>><?= (int)$y ?></option><?php endforeach; ?>
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-600 mb-1">Season</label>
+              <select name="rep_season" class="px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70">
+                <option value="">All Seasons</option>
+                <option value="Wet Season" <?= $rep_season === 'Wet Season' ? 'selected' : '' ?>>Wet Season</option>
+                <option value="Dry Season" <?= $rep_season === 'Dry Season' ? 'selected' : '' ?>>Dry Season</option>
+              </select>
+            </div>
+            <button type="submit" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-lg cursor-pointer">Apply Period</button>
+          </form>
 
-    function updateFinancialSummaryBars() {
-      const d = Number(lastFinancialData.disbursed || 0);
-      const s = Number(lastFinancialData.stock || 0);
-      const total = d + s;
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2.5 border-t border-slate-100 text-xs">
+            <div class="sm:col-span-5"><input type="text" id="reportSearchInput" oninput="filterFinancialReport()" placeholder="Search barangay name or #..." class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70"></div>
+            <div class="sm:col-span-3">
+              <select id="reportEcoFilter" onchange="filterFinancialReport()" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70">
+                <option value="ALL">All Dominant Ecosystems</option><option value="Irrigated">Irrigated</option><option value="Rainfed-Lowland">Rainfed-Lowland</option><option value="Rainfed-Upland">Rainfed-Upland</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <select id="reportActivityFilter" onchange="filterFinancialReport()" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70">
+                <option value="ALL">All Barangays</option><option value="WITH_DIST">With Releases</option><option value="ZERO_DIST">No Releases</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2"><button type="button" onclick="resetFinancialReportFilters()" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white hover:bg-slate-50 text-slate-600 font-medium cursor-pointer">Reset Filters</button></div>
+          </div>
+        </div>
 
-      const dPct = total > 0 ? (d / total) * 100 : 0;
-      const sPct = total > 0 ? (s / total) * 100 : 0;
+        <!-- OFFICIAL REPORT SHEET -->
+        <div id="officialReportSheet" class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <!-- Letterhead with logo slots -->
+          <div class="px-6 pt-5 pb-4 border-b-4 border-double border-emerald-900">
+            <div class="flex items-center justify-between gap-4">
+              <?= logo_slot($LGU_LOGO, 'Municipality of Labo seal', 'w-20 h-20', 'LGU SEAL') ?>
+              <div class="text-center flex-1 space-y-0.5">
+                <p class="text-[11px] uppercase tracking-widest text-slate-600">Republic of the Philippines</p>
+                <p class="text-[11px] uppercase tracking-widest text-slate-600">Province of Camarines Norte &bull; Municipality of Labo</p>
+                <h2 class="text-lg font-bold text-emerald-950 tracking-tight">OFFICE OF THE MUNICIPAL AGRICULTURIST</h2>
+              </div>
+              <?= logo_slot($OMAG_LOGO, 'OMAg logo', 'w-20 h-20', 'OMAg LOGO') ?>
+            </div>
+            <div class="mt-4 text-center">
+              <h3 class="text-base font-bold uppercase tracking-wide text-slate-950">Palay Seed Distribution &amp; Financial Status Report</h3>
+              <p class="text-xs text-slate-600 mt-0.5">Reporting Period: <strong><?= htmlspecialchars($periodLabel) ?></strong></p>
+            </div>
+            <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-1 text-[11px] text-slate-600 border border-slate-300 rounded-lg px-4 py-2.5">
+              <p><span class="font-semibold text-slate-800">Report No.:</span> <?= $repCode ?></p>
+              <p><span class="font-semibold text-slate-800">Date Generated:</span> <?= date('F d, Y h:i A') ?></p>
+              <p><span class="font-semibold text-slate-800">Prepared By:</span> <?= htmlspecialchars($_SESSION['full_name'] ?? 'OMAg Admin') ?></p>
+              <p><span class="font-semibold text-slate-800">Cancelled releases:</span> excluded</p>
+            </div>
+          </div>
 
-      const dShare = document.getElementById('fin-disbursed-share');
-      const sShare = document.getElementById('fin-stock-share');
-      const dBar = document.getElementById('fin-disbursed-bar');
-      const sBar = document.getElementById('fin-stock-bar');
-      const cDisb = document.getElementById('fin-combo-disb-seg');
-      const cStock = document.getElementById('fin-combo-stock-seg');
-      const totBagsEl = document.getElementById('fin-summary-total-bags');
-      const hSplit = document.getElementById('fin-hybrid-split');
-      const iSplit = document.getElementById('fin-inbred-split');
-      const riskNote = document.getElementById('fin-at-risk-note');
+          <!-- Executive summary -->
+          <div class="px-6 py-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50/60 border-b border-slate-200">
+            <div class="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/90">
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Rice Area</span>
+              <strong id="repSummaryArea" class="text-sm text-slate-950"><?= number_format($rep_total_ha, 2) ?> ha</strong>
+              <span id="repSummaryEco" class="block text-[10px] text-slate-500">Irr: <?= number_format($rep_total_irr, 1) ?> &bull; RL: <?= number_format($rep_total_low, 1) ?> &bull; RU: <?= number_format($rep_total_upl, 1) ?></span>
+            </div>
+            <div class="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/90">
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Beneficiaries Served</span>
+              <strong id="repSummaryServed" class="text-sm text-slate-950"><?= number_format($rep_total_srv) ?> farmers</strong>
+              <span class="block text-[10px] text-slate-500">Across <span id="repSummaryBrgyCount"><?= count($report_rows) ?></span> barangay(s)</span>
+            </div>
+            <div class="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/90">
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Seeds Released</span>
+              <strong id="repSummaryBags" class="text-sm text-emerald-900"><?= number_format($rep_total_bags) ?> bags</strong>
+              <span id="repSummaryWeight" class="block text-[10px] text-slate-500"><?= number_format($rep_total_wt, 2) ?> kg total weight</span>
+            </div>
+            <div class="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/90">
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Financial Value</span>
+              <strong id="repSummaryCost" class="text-sm text-emerald-900">&#8369;<?= number_format($rep_total_cost, 2) ?></strong>
+              <span id="repSummaryAvg" class="block text-[10px] text-slate-500">Avg. &#8369;<?= number_format($rep_avg_cost_per_bag, 2) ?> / bag</span>
+            </div>
+          </div>
 
-      if (dShare) dShare.textContent = `${dPct.toFixed(1)}%`;
-      if (sShare) sShare.textContent = `${sPct.toFixed(1)}%`;
-      if (dBar) dBar.style.width = `${Math.min(100, Math.max(0, dPct)).toFixed(1)}%`;
-      if (sBar) sBar.style.width = `${Math.min(100, Math.max(0, sPct)).toFixed(1)}%`;
-      if (cDisb) cDisb.style.width = `${Math.min(100, Math.max(0, dPct)).toFixed(1)}%`;
-      if (cStock) cStock.style.width = `${Math.min(100, Math.max(0, sPct)).toFixed(1)}%`;
+          <!-- I. Barangay table -->
+          <div class="px-6 pt-4 pb-1"><h4 class="text-xs font-bold uppercase tracking-wider text-emerald-900">I. Distribution Summary by Barangay</h4></div>
+          <div class="overflow-x-auto">
+            <table id="financialReportTable" class="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr class="bg-slate-100 text-slate-800 uppercase border-y-2 border-slate-300 text-[10.5px] tracking-wider">
+                  <th class="py-2.5 px-2.5 w-10">#</th><th class="py-2.5 px-3">Barangay</th>
+                  <th class="py-2.5 px-2.5 text-right">Irrigated (ha)</th><th class="py-2.5 px-2.5 text-right">Rainfed-Low (ha)</th><th class="py-2.5 px-2.5 text-right">Rainfed-Up (ha)</th><th class="py-2.5 px-2.5 text-right">Total (ha)</th>
+                  <th class="py-2.5 px-2.5 text-right">Served</th><th class="py-2.5 px-2.5 text-right">Bags</th><th class="py-2.5 px-2.5 text-right">Weight (kg)</th><th class="py-2.5 px-3 text-right">Value (&#8369;)</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200/80">
+                <?php foreach ($report_rows as $r):
+                  $rIrr = (float)$r['irrigated_ha']; $rLow = (float)$r['rainfed_lowland_ha']; $rUpl = (float)$r['rainfed_upland_ha']; $rTot = (float)$r['total_ha'];
+                  $rSrv = (int)$r['total_farmers_served']; $rBags = (int)$r['total_bags_distributed']; $rWt = (float)$r['total_weight_kg']; $rCost = (float)$r['total_cost_php'];
+                  $rName = (string)$r['barangay_name']; $rNum = (int)$r['brgy_number']; $rDom = (string)$r['dominant_ecosystem'];
+                ?>
+                  <tr class="rep-row even:bg-slate-50/50 hover:bg-emerald-50/40 transition"
+                      data-brgy-num="<?= $rNum ?>" data-brgy-name="<?= htmlspecialchars($rName, ENT_QUOTES, 'UTF-8') ?>" data-eco="<?= htmlspecialchars($rDom, ENT_QUOTES, 'UTF-8') ?>"
+                      data-irr="<?= $rIrr ?>" data-low="<?= $rLow ?>" data-upl="<?= $rUpl ?>" data-tot="<?= $rTot ?>"
+                      data-srv="<?= $rSrv ?>" data-bags="<?= $rBags ?>" data-wt="<?= $rWt ?>" data-cost="<?= $rCost ?>">
+                    <td class="py-2 px-2.5 text-slate-500"><?= $rNum ?></td>
+                    <td class="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap"><?= htmlspecialchars($rName) ?></td>
+                    <td class="py-2 px-2.5 text-right"><?= number_format($rIrr, 2) ?></td>
+                    <td class="py-2 px-2.5 text-right"><?= number_format($rLow, 2) ?></td>
+                    <td class="py-2 px-2.5 text-right"><?= number_format($rUpl, 2) ?></td>
+                    <td class="py-2 px-2.5 text-right font-bold"><?= number_format($rTot, 2) ?></td>
+                    <td class="py-2 px-2.5 text-right"><?= number_format($rSrv) ?></td>
+                    <td class="py-2 px-2.5 text-right font-medium"><?= number_format($rBags) ?></td>
+                    <td class="py-2 px-2.5 text-right"><?= number_format($rWt, 2) ?></td>
+                    <td class="py-2 px-3 text-right font-semibold <?= $rCost > 0 ? 'text-emerald-900' : 'text-slate-400' ?>">&#8369;<?= number_format($rCost, 2) ?></td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+              <tfoot>
+                <tr class="bg-emerald-50/90 text-slate-950 font-bold border-t-2 border-b-2 border-emerald-900 text-xs">
+                  <td colspan="2" class="py-2.5 px-3 uppercase tracking-wide">Municipal Total (<span id="repFootCount"><?= count($report_rows) ?></span>)</td>
+                  <td id="repFootIrr" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_irr, 2) ?></td>
+                  <td id="repFootLow" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_low, 2) ?></td>
+                  <td id="repFootUpl" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_upl, 2) ?></td>
+                  <td id="repFootTot" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_ha, 2) ?></td>
+                  <td id="repFootSrv" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_srv) ?></td>
+                  <td id="repFootBags" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_bags) ?></td>
+                  <td id="repFootWt" class="py-2.5 px-2.5 text-right"><?= number_format($rep_total_wt, 2) ?></td>
+                  <td id="repFootCost" class="py-2.5 px-3 text-right text-emerald-950">&#8369;<?= number_format($rep_total_cost, 2) ?></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
 
-      if (totBagsEl) {
-        const combBags = Number(lastFinancialData.disbursedBags || 0) + Number(lastFinancialData.stockBags || 0);
-        totBagsEl.textContent = `${combBags.toLocaleString()} total bags accounted`;
-      }
-      if (hSplit) {
-        hSplit.textContent = `Disbursed: ${formatPeso(lastFinancialData.hybridDisbursed)} \u2022 Stock: ${formatPeso(lastFinancialData.hybridStock)}`;
-      }
-      if (iSplit) {
-        iSplit.textContent = `Disbursed: ${formatPeso(lastFinancialData.inbredDisbursed)} \u2022 Stock: ${formatPeso(lastFinancialData.inbredStock)}`;
-      }
-      if (riskNote) {
-        riskNote.textContent = `At-risk stock: ${formatPeso(lastFinancialData.atRiskStockValue)}`;
-      }
-    }
+          <!-- II. By variety + III. Inventory snapshot -->
+          <div class="px-6 py-4 grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div>
+              <h4 class="text-xs font-bold uppercase tracking-wider text-emerald-900 mb-2">II. Releases by Variety</h4>
+              <table class="w-full text-left text-xs border-collapse">
+                <thead><tr class="bg-slate-100 uppercase text-[10.5px] tracking-wider border-y-2 border-slate-300"><th class="py-2 px-2">Variety</th><th class="py-2 px-2 text-right">Farmers</th><th class="py-2 px-2 text-right">Bags</th><th class="py-2 px-2 text-right">Weight (kg)</th><th class="py-2 px-2 text-right">Value (&#8369;)</th></tr></thead>
+                <tbody class="divide-y divide-slate-200/80">
+                  <?php if (empty($rep_variety)): ?><tr><td colspan="5" class="py-4 text-center text-slate-400">No releases in this period.</td></tr>
+                  <?php else: foreach ($rep_variety as $rv): ?>
+                    <tr><td class="py-1.5 px-2 font-medium"><?= htmlspecialchars($rv['variety_name']) ?> <span class="text-slate-400">(<?= htmlspecialchars($rv['seed_type']) ?>)</span></td>
+                        <td class="py-1.5 px-2 text-right"><?= number_format((int)$rv['farmers']) ?></td><td class="py-1.5 px-2 text-right"><?= number_format((int)$rv['bags']) ?></td>
+                        <td class="py-1.5 px-2 text-right"><?= number_format((float)$rv['wt'], 2) ?></td><td class="py-1.5 px-2 text-right">&#8369;<?= number_format((float)$rv['val'], 2) ?></td></tr>
+                  <?php endforeach; endif; ?>
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <h4 class="text-xs font-bold uppercase tracking-wider text-emerald-900 mb-2">III. Seed Stock Position (as of <?= date('F d, Y') ?>)</h4>
+              <table class="w-full text-left text-xs border-collapse">
+                <thead><tr class="bg-slate-100 uppercase text-[10.5px] tracking-wider border-y-2 border-slate-300"><th class="py-2 px-2">Lot Status</th><th class="py-2 px-2 text-right">Lots</th><th class="py-2 px-2 text-right">Bags on Hand</th><th class="py-2 px-2 text-right">Stock Value (&#8369;)</th></tr></thead>
+                <tbody class="divide-y divide-slate-200/80">
+                  <?php if (empty($rep_inventory)): ?><tr><td colspan="4" class="py-4 text-center text-slate-400">No seed lots on record.</td></tr>
+                  <?php else: foreach ($rep_inventory as $ri): ?>
+                    <tr><td class="py-1.5 px-2 font-medium"><?= htmlspecialchars($ri['viability_status']) ?></td><td class="py-1.5 px-2 text-right"><?= (int)$ri['lots'] ?></td>
+                        <td class="py-1.5 px-2 text-right"><?= number_format((int)$ri['bags']) ?></td><td class="py-1.5 px-2 text-right">&#8369;<?= number_format((float)$ri['val'], 2) ?></td></tr>
+                  <?php endforeach; endif; ?>
+                </tbody>
+              </table>
+              <p class="text-[10px] text-slate-400 mt-1.5">Stock position is a current snapshot and is not affected by the reporting period.</p>
+            </div>
+          </div>
 
-    async function refreshAll(showToast = false) {
-      if (isSyncing) return;
-      isSyncing = true;
+          <!-- Certification & signatories -->
+          <div class="px-6 py-6 border-t border-slate-200 text-xs">
+            <p class="text-[11px] text-slate-500 mb-8"><em>Certification:</em> I certify that this report is a true and correct summary of the rice area registry and seed distribution transactions recorded in the OMAg Labo Palay Seed System as of <?= date('F d, Y') ?>.</p>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-8">
+              <?php foreach ([
+                ['Prepared by:', $_SESSION['full_name'] ?? 'Authorized OMAg Staff', $_SESSION['position'] ?? 'Seed Coordinator'],
+                ['Reviewed / Verified by:', '______________________', 'Agricultural Technologist'],
+                ['Approved by:', '______________________', 'Municipal Agriculturist'],
+              ] as $sig): ?>
+                <div>
+                  <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-8"><?= $sig[0] ?></p>
+                  <div class="border-t border-slate-700 pt-1.5 text-center">
+                    <p class="font-bold text-slate-900"><?= htmlspecialchars($sig[1]) ?></p>
+                    <p class="text-[11px] text-slate-500"><?= htmlspecialchars($sig[2]) ?></p>
+                    <p class="text-[10px] text-slate-400">Signature over printed name / Date</p>
+                  </div>
+                </div>
+              <?php endforeach; ?>
+            </div>
+            <p class="mt-6 pt-3 border-t border-dashed border-slate-300 text-[10px] text-slate-400 text-center"><?= $repCode ?> &bull; System-generated by OMAg Labo Palay Seed Traceability System &bull; Period: <?= htmlspecialchars($periodLabel) ?></p>
+          </div>
+        </div>
+      </section>
 
-      const season = document.getElementById('season-filter')?.value || 'All';
-      const icon = document.getElementById('refresh-icon');
-      const btnRefresh = document.getElementById('btn-refresh');
-      if (icon) icon.classList.add('animate-spin');
-      if (btnRefresh) btnRefresh.disabled = true;
+      <!-- =====================================================================
+           TAB 8: AUTOMATED NOTIFICATIONS & TESTING ALERTS
+      ====================================================================== -->
+      <section id="tab-notifications" class="tab-panel space-y-4">
+        <?php
+          $todayStr = date('Y-m-d');
+          $totalAlertsCount = count($notifications_list);
+          $unresolvedCount = 0;
+          $overdueCount = 0;
+          foreach ($notifications_list as $chk) {
+              if ((int)$chk['is_read'] === 0) {
+                  $unresolvedCount++;
+                  if (!empty($chk['due_date']) && $chk['due_date'] < $todayStr) {
+                      $overdueCount++;
+                  }
+              }
+          }
+        ?>
 
-      const labelText = season === 'All' ? 'All Seasons' : season;
-      const dLabel = document.getElementById('kpi-disbursed-label');
-      const ovNote = document.getElementById('overview-season-note');
-      const finNote = document.getElementById('fin-season-note');
-      if (dLabel) dLabel.textContent = `Disbursed Value (${season === 'All' ? 'All' : season.replace(' Season', '')})`;
-      if (ovNote) ovNote.textContent = `Filtered by: ${labelText}`;
-      if (finNote) finNote.textContent = `Season scope: ${labelText}`;
+        <!-- Filter & Search Header -->
+        <div class="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-bold text-slate-900">Seed Viability &amp; Operational Alerts</h2>
+                <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-slate-100 text-slate-700">
+                  <?= $unresolvedCount ?> Unresolved
+                </span>
+                <?php if ($overdueCount > 0): ?>
+                  <span class="px-2 py-0.5 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-200">
+                    <?= $overdueCount ?> Overdue
+                  </span>
+                <?php endif; ?>
+              </div>
+              <p class="text-xs text-slate-500 mt-0.5">Automated notifications for 6-month germination retesting, security logs, and field anomalies</p>
+            </div>
+          </div>
 
-      try {
-        const res = await fetch(`api_admin_command.php?season=${encodeURIComponent(season)}`);
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          throw new Error(data.error || 'Failed to sync dashboard data.');
-        }
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-1 border-t border-slate-100 text-xs">
+            <div class="sm:col-span-5 relative">
+              <input type="text"
+                     id="alertSearchInput"
+                     oninput="filterAlerts()"
+                     placeholder="Search lot number, variety, title, or message..."
+                     class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+            </div>
 
-        const finRows = Array.isArray(data.financial_report) ? data.financial_report : [];
-        const batchList = Array.isArray(data.batches) ? data.batches : [];
-        const distList = Array.isArray(data.distributions) ? data.distributions : [];
+            <div class="sm:col-span-3">
+              <select id="alertTypeFilter"
+                      onchange="filterAlerts()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <option value="ALL">All Alert Types</option>
+                <option value="Viability Test Due">Viability Test Due</option>
+                <option value="Low Viability Alert">Low Viability Alert</option>
+                <option value="Farmer Feedback Alert">Farmer Feedback Alert</option>
+                <option value="Security Audit">Security Audit</option>
+              </select>
+            </div>
 
-        const issuedByLot = new Map();
-        distList.forEach((d) => {
-          const lot = String(d.lot_number || '');
-          if (!lot) return;
-          const bags = Number(d.bags_released ?? d.bags_distributed ?? d.quantity_bags ?? 0);
-          issuedByLot.set(lot, (issuedByLot.get(lot) || 0) + bags);
-        });
+            <div class="sm:col-span-2">
+              <select id="alertStatusFilter"
+                      onchange="filterAlerts()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/70 text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                <option value="ALL">All Statuses</option>
+                <option value="UNRESOLVED">Unresolved</option>
+                <option value="OVERDUE">Overdue Only</option>
+                <option value="RESOLVED">Resolved</option>
+              </select>
+            </div>
 
-        let disbursedTotal = 0;
-        let stockTotal = 0;
-        let hybridDisbursed = 0;
-        let inbredDisbursed = 0;
-        let hybridStock = 0;
-        let inbredStock = 0;
-        let disbursedBags = 0;
-        let stockBags = 0;
-        let atRiskStockValue = 0;
-        let lotRows = [];
+            <div class="sm:col-span-2 flex items-center justify-end">
+              <button type="button"
+                      onclick="resetAlertFilters()"
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white hover:bg-slate-50 text-slate-600 font-medium transition cursor-pointer">
+                Reset Filters
+              </button>
+            </div>
+          </div>
+        </div>
 
-        if (finRows.length) {
-          finRows.forEach((r) => {
-            const unitCost = resolveUnitCost(r);
-            const rawDisb = Number(r.disbursed_subsidy_value_php ?? r.disbursed_value_php ?? 0);
-            const rawStock = Number(r.remaining_stock_value_php ?? r.stock_value_php ?? 0);
-            const lotKey = String(r.lot_number || '');
-            const bRem = Number(r.bags_remaining ?? r.remaining_bags ?? (unitCost > 0 ? Math.round(rawStock / unitCost) : 0));
-            const bIssued = Number(
-              r.bags_disbursed ?? r.bags_released ?? r.bags_distributed ??
-              (issuedByLot.get(lotKey) ?? (unitCost > 0 ? Math.round(rawDisb / unitCost) : 0))
-            );
-            const dVal = rawDisb > 0 ? rawDisb : (bIssued * unitCost);
-            const sVal = rawStock > 0 ? rawStock : (bRem * unitCost);
-            const seedClass = String(r.seed_class || '');
-            const statusStr = String(r.viability_status || 'Monitored');
+        <!-- Bulk Actions Form Wrapping Alert Cards -->
+        <form id="bulkAlertsForm" method="POST" onsubmit="return confirmBulkResolve()">
+          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+          <input type="hidden" name="action" value="bulk_resolve_notifications">
 
-            disbursedTotal += dVal;
-            stockTotal += sVal;
-            disbursedBags += bIssued;
-            stockBags += bRem;
+          <?php if ($unresolvedCount > 0): ?>
+            <div class="mb-3 px-4 py-2.5 rounded-xl bg-slate-100/90 border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <label class="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer select-none">
+                <input type="checkbox"
+                       id="selectAllAlerts"
+                       onchange="toggleAllAlertCheckboxes(this.checked)"
+                       class="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600/30 cursor-pointer">
+                <span>Select All Visible Unresolved (<span id="selectedAlertCount">0</span> selected)</span>
+              </label>
 
-            if (statusStr.toLowerCase().includes('quarantin') || statusStr.toLowerCase().includes('retest')) {
-              atRiskStockValue += sVal;
-            }
+              <button type="submit"
+                      id="bulkResolveBtn"
+                      disabled
+                      class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold transition cursor-pointer">
+                <i data-lucide="check-check" class="w-3.5 h-3.5"></i>
+                <span>Resolve Selected</span>
+              </button>
+            </div>
+          <?php endif; ?>
 
-            if (seedClass.toLowerCase().includes('hybrid')) {
-              hybridDisbursed += dVal;
-              hybridStock += sVal;
-            } else {
-              inbredDisbursed += dVal;
-              inbredStock += sVal;
-            }
+          <div id="alertsList" class="space-y-3">
+            <?php if (empty($notifications_list)): ?>
+              <div class="bg-white p-8 rounded-2xl border border-slate-200/90 text-center text-xs text-slate-400">No system alerts.</div>
+            <?php else:
+              foreach ($notifications_list as $n):
+                $isRead = (int)$n['is_read'] === 1;
+                $dueDate = $n['due_date'] ?? null;
+                $isOverdue = (!$isRead && !empty($dueDate) && $dueDate < $todayStr);
+                $isDueSoon = (!$isRead && !empty($dueDate) && !$isOverdue && (strtotime($dueDate) <= strtotime('+15 days', strtotime($todayStr))));
+                $daysOverdue = $isOverdue ? (int)floor((strtotime($todayStr) - strtotime($dueDate)) / 86400) : 0;
 
-            if (r.lot_number) {
-              lotRows.push({
-                lot_number: r.lot_number,
-                variety_code: r.variety_code || '',
-                seed_class: seedClass,
-                unit_cost: unitCost,
-                bags_issued: bIssued,
-                disbursed_value: dVal,
-                bags_remaining: bRem,
-                stock_value: sVal,
-                viability_status: statusStr,
-              });
-            }
-          });
-        }
+                if ($isRead) {
+                    $cardStyle = 'border-slate-200/80 opacity-65 bg-white';
+                    $badgeStyle = 'bg-slate-100 text-slate-700';
+                } elseif ($isOverdue) {
+                    $cardStyle = 'border-rose-300 bg-rose-50/25 shadow-2xs';
+                    $badgeStyle = 'bg-rose-100 text-rose-800 border border-rose-200';
+                } elseif ($isDueSoon || $n['notification_type'] === 'Low Viability Alert') {
+                    $cardStyle = 'border-amber-300 bg-white shadow-2xs';
+                    $badgeStyle = 'bg-amber-100 text-amber-800 border border-amber-200';
+                } else {
+                    $cardStyle = 'border-slate-200 bg-white shadow-2xs';
+                    $badgeStyle = 'bg-sky-100 text-sky-800 border border-sky-200';
+                }
 
-        if (!lotRows.length && batchList.length) {
-          lotRows = batchList.map((b) => {
-            const unitCost = resolveUnitCost(b);
-            const bagsRem = Number(b.bags_remaining || 0);
-            const bagsIssued = issuedByLot.get(String(b.lot_number || '')) || 0;
-            const dVal = bagsIssued * unitCost;
-            const sVal = bagsRem * unitCost;
-            const seedClass = String(b.seed_class || '');
-            const statusStr = String(b.viability_status || 'Monitored');
+                $searchBlob = strtolower(
+                    ($n['notification_type'] ?? '') . ' ' .
+                    ($n['title'] ?? '') . ' ' .
+                    ($n['message'] ?? '') . ' ' .
+                    ($n['lot_number'] ?? '') . ' ' .
+                    ($n['variety_name'] ?? '')
+                );
+            ?>
+              <div class="alert-item p-4 rounded-2xl border <?= $cardStyle ?> flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition"
+                   data-type="<?= htmlspecialchars($n['notification_type']) ?>"
+                   data-status="<?= $isRead ? 'RESOLVED' : 'UNRESOLVED' ?>"
+                   data-overdue="<?= $isOverdue ? '1' : '0' ?>"
+                   data-search="<?= htmlspecialchars($searchBlob) ?>">
 
-            disbursedTotal += dVal;
-            stockTotal += sVal;
-            disbursedBags += bagsIssued;
-            stockBags += bagsRem;
+                <div class="flex items-start gap-3 min-w-0">
+                  <?php if (!$isRead): ?>
+                    <input type="checkbox"
+                           name="notification_ids[]"
+                           value="<?= (int)$n['id'] ?>"
+                           onchange="syncBulkAlertState()"
+                           class="alert-checkbox mt-1 w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600/30 cursor-pointer shrink-0">
+                  <?php endif; ?>
 
-            if (statusStr.toLowerCase().includes('quarantin') || statusStr.toLowerCase().includes('retest')) {
-              atRiskStockValue += sVal;
-            }
+                  <div class="space-y-1.5 min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md <?= $badgeStyle ?>">
+                        <?= htmlspecialchars($n['notification_type']) ?>
+                      </span>
 
-            if (seedClass.toLowerCase().includes('hybrid')) {
-              hybridDisbursed += dVal;
-              hybridStock += sVal;
-            } else {
-              inbredDisbursed += dVal;
-              inbredStock += sVal;
-            }
+                      <?php if ($isOverdue): ?>
+                        <span class="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-red-600 text-white">
+                          Overdue by <?= $daysOverdue ?> <?= $daysOverdue === 1 ? 'day' : 'days' ?>
+                        </span>
+                      <?php elseif ($isDueSoon): ?>
+                        <span class="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-amber-500 text-slate-950">
+                          Due Within 15d
+                        </span>
+                      <?php endif; ?>
 
-            return {
-              lot_number: b.lot_number || '',
-              variety_code: b.variety_code || '',
-              seed_class: seedClass,
-              unit_cost: unitCost,
-              bags_issued: bagsIssued,
-              disbursed_value: dVal,
-              bags_remaining: bagsRem,
-              stock_value: sVal,
-              viability_status: statusStr,
-            };
-          });
-        }
+                      <h3 class="text-sm font-bold text-slate-900"><?= htmlspecialchars($n['title']) ?></h3>
+                    </div>
 
-        lastFinancialData = {
-          disbursed: disbursedTotal,
-          stock: stockTotal,
-          hybridDisbursed,
-          inbredDisbursed,
-          hybridStock,
-          inbredStock,
-          disbursedBags,
-          stockBags,
-          atRiskStockValue,
-          lotRows,
-        };
+                    <?php if (!empty($n['lot_number']) || !empty($n['variety_name'])): ?>
+                      <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 bg-slate-50/90 border border-slate-200/70 rounded-lg px-2.5 py-1">
+                        <?php if (!empty($n['lot_number'])): ?>
+                          <span>Lot: <strong class="text-slate-800"><?= htmlspecialchars($n['lot_number']) ?></strong></span>
+                        <?php endif; ?>
+                        <?php if (!empty($n['variety_name'])): ?>
+                          <span>&bull; Variety: <strong class="text-slate-800"><?= htmlspecialchars($n['variety_name']) ?></strong><?= !empty($n['seed_type']) ? ' (' . htmlspecialchars($n['seed_type']) . ')' : '' ?></span>
+                        <?php endif; ?>
+                        <?php if (isset($n['available_bags'])): ?>
+                          <span>&bull; Stock: <strong class="text-slate-800"><?= (int)$n['available_bags'] ?> bags</strong></span>
+                        <?php endif; ?>
+                        <?php if (!empty($n['viability_status'])): ?>
+                          <span>&bull; Lot Status: <strong class="text-slate-800"><?= htmlspecialchars($n['viability_status']) ?></strong></span>
+                        <?php endif; ?>
+                      </div>
+                    <?php endif; ?>
 
-        const retestCount = batchList.filter((b) => {
-          const status = String(b.viability_status || '').toLowerCase();
-          const days = Number(b.days_until_due ?? 999);
-          return status.includes('retest') || status.includes('quarantin') || days <= 14;
-        }).length;
+                    <p class="text-xs text-slate-600 leading-relaxed"><?= htmlspecialchars((string)$n['message']) ?></p>
 
-        lastClusterRows = Array.isArray(data.cluster_status) ? data.cluster_status : [];
-        lastAuditRows = Array.isArray(data.audit_log) ? data.audit_log : [];
+                    <p class="text-[11px] text-slate-400">
+                      Created: <?= htmlspecialchars((string)$n['created_at']) ?>
+                      <?php if (!empty($dueDate)): ?>
+                        &bull; Due: <span class="<?= $isOverdue ? 'text-rose-700 font-bold' : 'text-slate-600 font-medium' ?>"><?= htmlspecialchars($dueDate) ?></span>
+                      <?php endif; ?>
+                    </p>
+                  </div>
+                </div>
 
-        const varCount = lastClusterRows.filter((c) => Number(c.variance_flag || 0) === 1).length;
+                <!-- Right Action Buttons -->
+                <div class="flex items-center gap-2 shrink-0 sm:pt-0.5">
+                  <?php if (!empty($n['seed_lot_id']) && !$isRead): ?>
+                    <button type="button"
+                            onclick="jumpToViabilityTest(<?= (int)$n['seed_lot_id'] ?>)"
+                            class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-emerald-700 text-emerald-800 bg-emerald-50/70 hover:bg-emerald-100 rounded-lg transition cursor-pointer">
+                      <i data-lucide="flask-conical" class="w-3.5 h-3.5"></i>
+                      <span>Log Test</span>
+                    </button>
+                  <?php endif; ?>
 
-        document.getElementById('kpi-disbursed').textContent = formatPeso(lastFinancialData.disbursed);
-        document.getElementById('kpi-stock').textContent = formatPeso(lastFinancialData.stock);
-        document.getElementById('kpi-batch-count').textContent = `${batchList.length} seed lots monitored`;
-        document.getElementById('kpi-retests').textContent = String(retestCount + varCount);
-        document.getElementById('kpi-variance-sub').textContent = `${varCount} cluster/override variances \u2022 ${retestCount} retest/quarantine watch`;
+                  <?php if (!$isRead): ?>
+                    <button type="button"
+                            onclick="resolveSingleAlert(<?= (int)$n['id'] ?>, <?= $isOverdue ? 'true' : 'false' ?>)"
+                            class="px-3 py-1.5 text-xs font-semibold bg-emerald-800 text-white rounded-lg hover:bg-emerald-900 transition cursor-pointer">
+                      Resolve
+                    </button>
+                  <?php else: ?>
+                    <span class="inline-flex items-center gap-1 text-xs font-medium text-slate-400 px-2 py-1">
+                      <i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-emerald-600"></i>
+                      Resolved
+                    </span>
+                  <?php endif; ?>
+                </div>
+              </div>
+            <?php endforeach; endif; ?>
+          </div>
+        </form>
 
-        document.getElementById('fin-summary-disbursed').textContent = formatPeso(lastFinancialData.disbursed);
-        document.getElementById('fin-summary-disbursed-bags').textContent = `${lastFinancialData.disbursedBags.toLocaleString()} bags issued`;
-        document.getElementById('fin-summary-stock').textContent = formatPeso(lastFinancialData.stock);
-        document.getElementById('fin-summary-stock-bags').textContent = `${lastFinancialData.stockBags.toLocaleString()} bags on hand`;
-        document.getElementById('fin-summary-total').textContent = formatPeso(lastFinancialData.disbursed + lastFinancialData.stock);
-        updateFinancialSummaryBars();
+        <!-- Hidden Single-Alert Resolve Form (avoids nested forms) -->
+        <form id="singleAlertResolveForm" method="POST" class="hidden">
+          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+          <input type="hidden" name="action" value="mark_notification_read">
+          <input type="hidden" name="notification_id" id="singleAlertIdInput" value="">
+        </form>
+      </section>
 
-        const vAlerts = Array.isArray(data.variance_alerts) ? data.variance_alerts : [];
-        const pAlerts = Array.isArray(data.pending_alerts) ? data.pending_alerts : [];
-        const combinedAlerts = [
-          ...vAlerts.map((a) => a.message || a.type || ''),
-          ...pAlerts.map((n) => n.message_body || ''),
-        ].filter(Boolean);
+      <!-- =====================================================================
+           TAB 9: MASTER DATA & REFERENCE CONFIGURATION
+      ====================================================================== -->
+      <section id="tab-masterdata" class="tab-panel space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs self-start">
+            <h2 class="text-sm font-bold text-slate-900 mb-4">Add Palay Seed Variety</h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="add_variety">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Variety Name</label>
+                <input type="text" name="variety_name" required placeholder="e.g., NSIC Rc 506" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Seed Type</label>
+                  <select name="seed_type" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                    <option value="Inbred">Inbred</option>
+                    <option value="Hybrid">Hybrid</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Maturity</label>
+                  <input type="text" name="maturity_days" placeholder="112 days" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Bag Weight (kg)</label>
+                  <input type="number" step="0.01" name="bag_weight_kg" value="20.00" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Unit Cost (PHP)</label>
+                  <input type="number" step="0.01" name="unit_cost_php" value="1280.00" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+              </div>
+              <div class="pt-1 space-y-1.5 text-xs">
+                <p class="font-semibold text-slate-700">Ecosystem Suitability Rules:</p>
+                <label class="flex items-center gap-2"><input type="checkbox" name="suitable_irrigated" checked> Suitable for Irrigated</label>
+                <label class="flex items-center gap-2"><input type="checkbox" name="suitable_rainfed_lowland"> Suitable for Rainfed-Lowland</label>
+                <label class="flex items-center gap-2"><input type="checkbox" name="suitable_rainfed_upland"> Suitable for Rainfed-Upland</label>
+              </div>
+              <input type="hidden" name="characteristics" value="Configured via Admin Console">
+              <button type="submit" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Add Variety</button>
+            </form>
+          </div>
 
-        const badge = document.getElementById('alert-badge');
-        const alertsList = document.getElementById('alerts-list');
-        if (badge) badge.textContent = `Alerts: ${combinedAlerts.length}`;
-        if (alertsList) {
-          alertsList.innerHTML = combinedAlerts.length
-            ? combinedAlerts.map((msg) => `<li>${escapeHtml(msg)}</li>`).join('')
-            : '<li>No active variance or viability alerts for the selected season.</li>';
-        }
+          <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100">
+              <h2 class="text-sm font-bold text-slate-900">Registered Palay Seed Varieties &amp; Suitability Rules</h2>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                  <tr><th class="py-3 px-3">Variety</th><th class="py-3 px-3">Type</th><th class="py-3 px-3">Bag kg</th><th class="py-3 px-3">Cost ₱</th><th class="py-3 px-3">Maturity</th><th class="py-3 px-3">Irr</th><th class="py-3 px-3">RL</th><th class="py-3 px-3">RU</th><th class="py-3 px-3">Actions</th></tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  <?php foreach ($varieties_list as $v): $vid = (int)$v['id']; ?>
+                    <tr class="hover:bg-slate-50/80 transition">
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" name="variety_name" required value="<?= htmlspecialchars($v['variety_name']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-32 bg-white font-semibold"></td>
+                      <td class="py-2 px-3"><select form="varForm<?= $vid ?>" name="seed_type" class="border border-slate-300 rounded-lg px-1 py-1 bg-white"><option <?= $v['seed_type']==='Inbred'?'selected':'' ?>>Inbred</option><option <?= $v['seed_type']==='Hybrid'?'selected':'' ?>>Hybrid</option></select></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" type="number" step="0.01" min="0.01" name="bag_weight_kg" value="<?= htmlspecialchars((string)$v['bag_weight_kg']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-16 bg-white"></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" type="number" step="0.01" min="0" name="unit_cost_php" value="<?= htmlspecialchars((string)$v['unit_cost_php']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-20 bg-white"></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" name="maturity_days" value="<?= htmlspecialchars((string)($v['maturity_days'] ?? '')) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-20 bg-white"></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" type="checkbox" name="suitable_irrigated" <?= $v['suitable_irrigated'] ? 'checked' : '' ?>></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" type="checkbox" name="suitable_rainfed_lowland" <?= $v['suitable_rainfed_lowland'] ? 'checked' : '' ?>></td>
+                      <td class="py-2 px-3"><input form="varForm<?= $vid ?>" type="checkbox" name="suitable_rainfed_upland" <?= $v['suitable_rainfed_upland'] ? 'checked' : '' ?>></td>
+                      <td class="py-2 px-3 whitespace-nowrap">
+                        <form id="varForm<?= $vid ?>" method="POST" class="inline">
+                          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                          <input type="hidden" name="action" value="update_variety">
+                          <input type="hidden" name="variety_id" value="<?= $vid ?>">
+                          <button type="submit" class="px-2.5 py-1 bg-emerald-800 text-white font-medium rounded-lg hover:bg-emerald-900 cursor-pointer">Save</button>
+                        </form>
+                        <form method="POST" class="inline" onsubmit="return confirm('Delete this variety? Only possible if it has no seed lots.')">
+                          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                          <input type="hidden" name="action" value="delete_variety">
+                          <input type="hidden" name="variety_id" value="<?= $vid ?>">
+                          <button type="submit" class="px-2.5 py-1 border border-red-200 text-red-700 rounded-lg hover:bg-red-50 cursor-pointer">Delete</button>
+                        </form>
+                      </td>
+                    </tr>
+                  <?php endforeach; ?>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
 
-        renderCharts();
-        renderFinancialLedgerTable();
-        renderClusterSummaryAndTable();
-        renderAuditTable();
-        await loadStatusReport(false);
-        await loadGovernanceState();
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100">
+            <h2 class="text-sm font-bold text-slate-900">7 Agricultural Clusters &amp; 13 Farmer Associations</h2>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                <tr>
+                  <th class="py-2.5 px-3">Cluster</th>
+                  <th class="py-2.5 px-3">Association Name</th>
+                  <th class="py-2.5 px-3">President</th>
+                  <th class="py-2.5 px-3">Farmers</th>
+                  <th class="py-2.5 px-3">Area (ha)</th>
+                  <th class="py-2.5 px-3">Update</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <?php foreach ($associations_list as $a): $aid = (int)$a['id']; ?>
+                  <tr class="hover:bg-slate-50/80 transition">
+                    <td class="py-2.5 px-3 font-bold">Cluster <?= (int)$a['cluster_number'] ?></td>
+                    <td class="py-2.5 px-3 font-semibold text-slate-900"><?= htmlspecialchars($a['name']) ?></td>
+                    <td class="py-2 px-3"><input form="assocForm<?= $aid ?>" type="text" name="president_name" value="<?= htmlspecialchars((string)$a['president_name']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-40 bg-white"></td>
+                    <td class="py-2 px-3"><input form="assocForm<?= $aid ?>" type="number" min="0" name="registered_farmers_count" value="<?= (int)$a['registered_farmers_count'] ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-16 bg-white"></td>
+                    <td class="py-2 px-3"><input form="assocForm<?= $aid ?>" type="number" step="0.0001" min="0" name="total_area_ha" value="<?= htmlspecialchars((string)$a['total_area_ha']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-24 bg-white"></td>
+                    <td class="py-2 px-3">
+                      <form id="assocForm<?= $aid ?>" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                        <input type="hidden" name="action" value="update_association">
+                        <input type="hidden" name="association_id" value="<?= $aid ?>">
+                        <button type="submit" class="px-2.5 py-1 bg-emerald-800 text-white font-medium rounded-lg hover:bg-emerald-900 transition cursor-pointer">Save</button>
+                      </form>
+                    </td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
-        if (showToast) {
-          showBanner(`Synced OMAg Labo command data (${labelText}).`, 'success');
-        }
-      } catch (e) {
-        updateFinancialSummaryBars();
-        renderCharts();
-        renderFinancialLedgerTable();
-        renderClusterSummaryAndTable();
-        await loadStatusReport(false);
-        if (showToast) {
-          showBanner(e.message || 'Could not reach api_admin_command.php.', 'warn');
-        }
-      } finally {
-        isSyncing = false;
-        if (icon) icon.classList.remove('animate-spin');
-        if (btnRefresh) btnRefresh.disabled = false;
-      }
-    }
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100">
+            <h2 class="text-sm font-bold text-slate-900">Barangay Rice Area by Ecosystem</h2>
+            <p class="text-xs text-slate-500 mt-0.5">Edit hectares; total and dominant ecosystem are recomputed on save.</p>
+          </div>
+          <div class="overflow-auto max-h-[420px]">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-50 text-slate-600 uppercase text-[11px] tracking-wider sticky top-0">
+                <tr><th class="py-2.5 px-3">#</th><th class="py-2.5 px-3">Barangay</th><th class="py-2.5 px-3">Irrigated</th><th class="py-2.5 px-3">Rainfed-Low</th><th class="py-2.5 px-3">Rainfed-Up</th><th class="py-2.5 px-3">Total</th><th class="py-2.5 px-3">Dominant</th><th class="py-2.5 px-3">Save</th></tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <?php foreach ($barangays_list as $b): $bid = (int)$b['id']; ?>
+                  <tr class="hover:bg-slate-50/80">
+                    <td class="py-2 px-3 text-slate-500"><?= (int)$b['brgy_number'] ?></td>
+                    <td class="py-2 px-3 font-semibold text-slate-900"><?= htmlspecialchars($b['name']) ?></td>
+                    <td class="py-2 px-3"><input form="brgyForm<?= $bid ?>" type="number" step="0.01" min="0" name="irrigated_ha" value="<?= (float)$b['irrigated_ha'] ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-24"></td>
+                    <td class="py-2 px-3"><input form="brgyForm<?= $bid ?>" type="number" step="0.01" min="0" name="rainfed_lowland_ha" value="<?= (float)$b['rainfed_lowland_ha'] ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-24"></td>
+                    <td class="py-2 px-3"><input form="brgyForm<?= $bid ?>" type="number" step="0.01" min="0" name="rainfed_upland_ha" value="<?= (float)$b['rainfed_upland_ha'] ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-24"></td>
+                    <td class="py-2 px-3 font-bold"><?= number_format((float)$b['total_ha'], 2) ?></td>
+                    <td class="py-2 px-3"><?= htmlspecialchars($b['dominant_ecosystem']) ?></td>
+                    <td class="py-2 px-3">
+                      <form id="brgyForm<?= $bid ?>" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                        <input type="hidden" name="action" value="update_barangay">
+                        <input type="hidden" name="barangay_id" value="<?= $bid ?>">
+                        <button type="submit" class="px-2.5 py-1 bg-emerald-800 text-white rounded-lg hover:bg-emerald-900 cursor-pointer">Save</button>
+                      </form>
+                    </td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
-    async function runAlertScan() {
-      const btn = document.getElementById('btn-scan');
-      if (btn) btn.disabled = true;
-      try {
-        const res = await fetch('api_admin_command.php', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'scan_alerts', csrf_token: CSRF_TOKEN }),
-        });
-        const data = await res.json();
-        await refreshAll(false);
-        const panel = document.getElementById('alerts-panel');
-        if (panel) panel.classList.remove('hidden');
-        showBanner(data.message || 'Alert scan completed.', 'info');
-      } catch (e) {
-        await refreshAll(false);
-        showBanner('Alert scan refreshed current dashboard alerts.', 'info');
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
+      <!-- =====================================================================
+           TAB 10: USER & ACCESS MANAGEMENT
+      ====================================================================== -->
+      <section id="tab-users" class="tab-panel space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs self-start">
+            <h2 class="text-sm font-bold text-slate-900 mb-4">Create OMAg Staff Account</h2>
+            <form method="POST" class="space-y-3 text-sm">
+              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+              <input type="hidden" name="action" value="add_user">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Full Name</label>
+                <input type="text" name="full_name" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Official Position</label>
+                <input type="text" name="position" required placeholder="e.g., Agricultural Technologist" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">System Role</label>
+                  <select name="role" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                    <option value="agriculturist">Agriculturist</option>
+                    <option value="encoder">Encoder</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Contact No.</label>
+                  <input type="text" name="contact_number" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Username</label>
+                <input type="text" name="username" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Initial Password</label>
+                <input type="password" name="password" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+              </div>
+              <button type="submit" class="w-full py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-semibold rounded-lg shadow-2xs transition cursor-pointer">Create Account</button>
+            </form>
+          </div>
 
-    document.addEventListener('DOMContentLoaded', () => {
-      const hashTab = (window.location.hash || '').replace(/^#/, '');
-      const startingTab = TAB_TITLES[hashTab] ? hashTab : INITIAL_TAB;
-      switchTab(startingTab);
-      refreshAll(false);
-    });
-  </script>
+          <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100">
+              <h2 class="text-sm font-bold text-slate-900">Authorized Personnel Accounts</h2>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50/90 text-slate-600 uppercase border-b border-slate-200/80 text-[11px] tracking-wider">
+                  <tr>
+                    <th class="py-3 px-4">Staff Name</th>
+                    <th class="py-3 px-4">Role / Position</th>
+                    <th class="py-3 px-4">Username</th>
+                    <th class="py-3 px-4">Status</th>
+                    <th class="py-3 px-4">Access Controls</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  <?php foreach ($users_list as $u): ?>
+                    <?php $uid = (int)$u['id']; $isSelf = ($uid === (int)$_SESSION['user_id']); ?>
+                    <tr class="hover:bg-slate-50/80 transition align-top">
+                      <td class="py-3 px-4"><input form="userEdit<?= $uid ?>" name="full_name" required value="<?= htmlspecialchars($u['full_name']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-40 bg-white font-semibold"></td>
+                      <td class="py-3 px-4 space-y-1">
+                        <select form="userEdit<?= $uid ?>" name="role" class="border border-slate-300 rounded-lg px-2 py-1 bg-white uppercase font-semibold text-emerald-800">
+                          <?php foreach (['admin', 'agriculturist', 'encoder'] as $rl): ?><option value="<?= $rl ?>" <?= $u['role'] === $rl ? 'selected' : '' ?>><?= $rl ?></option><?php endforeach; ?>
+                        </select>
+                        <input form="userEdit<?= $uid ?>" name="position" value="<?= htmlspecialchars((string)$u['position']) ?>" class="border border-slate-300 rounded-lg px-2 py-1 w-44 bg-white block">
+                      </td>
+                      <td class="py-3 px-4"><?= htmlspecialchars($u['username']) ?></td>
+                      <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-full font-semibold <?= $u['is_active'] ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600' ?>"><?= $u['is_active'] ? 'Active' : 'Inactive' ?></span></td>
+                      <td class="py-3 px-4">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <form id="userEdit<?= $uid ?>" method="POST">
+                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                            <input type="hidden" name="action" value="update_user">
+                            <input type="hidden" name="user_id" value="<?= $uid ?>">
+                            <button type="submit" class="px-2.5 py-1 bg-emerald-800 text-white font-medium rounded-lg hover:bg-emerald-900 cursor-pointer">Save</button>
+                          </form>
+                          <?php if (!$isSelf): ?>
+                            <form method="POST" onsubmit="return confirm('Change this account\'s status?')">
+                              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                              <input type="hidden" name="action" value="toggle_user_status">
+                              <input type="hidden" name="user_id" value="<?= $uid ?>">
+                              <button type="submit" class="px-2.5 py-1 border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"><?= $u['is_active'] ? 'Deactivate' : 'Activate' ?></button>
+                            </form>
+                          <?php endif; ?>
+                          <form method="POST" class="flex items-center gap-1">
+                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+                            <input type="hidden" name="action" value="reset_user_password">
+                            <input type="hidden" name="user_id" value="<?= $uid ?>">
+                            <input type="password" name="new_password" required minlength="8" placeholder="New pass (8+)" class="border border-slate-300 rounded-lg px-2 py-1 w-28 bg-white">
+                            <button type="submit" class="px-2 py-1 bg-slate-800 text-white font-medium rounded-lg hover:bg-slate-900 cursor-pointer">Reset</button>
+                          </form>
+                        </div>
+                      </td>
+                    </tr>
+                  <?php endforeach; ?>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
 
-  <!-- Logout Confirmation Modal -->
-  <div id="logout-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/60 p-4 no-print" role="dialog" aria-modal="true" aria-labelledby="logout-modal-title">
-    <div id="logout-modal-card" class="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-sm w-full p-6 space-y-4">
-      <div class="space-y-1">
-        <h2 id="logout-modal-title" class="text-base font-extrabold text-slate-900 tracking-tight">Confirm Logout</h2>
-        <p class="text-xs text-slate-600">
-          Are you sure you want to log out of <strong class="text-slate-800"><?= htmlspecialchars($currentName) ?></strong>'s session? Any unsaved form input on this page will be lost.
-        </p>
+    </div>
+  </main>
+</div>
+
+<!-- =====================================================================
+     GLOBAL MODALS (placed outside tab panels so they always overlay correctly)
+====================================================================== -->
+
+<!-- Lot Chain-of-Custody Modal -->
+<div id="lotTraceModal"
+     style="display: none;"
+     class="fixed inset-0 z-50 items-center justify-center bg-slate-950/60 p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="lotTraceModalTitle">
+  <div class="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl border border-slate-200 space-y-4">
+    <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+      <div>
+        <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Seed Lot Chain-of-Custody</p>
+        <h3 id="lotTraceModalTitle" class="text-base font-bold text-slate-900 mt-0.5">Lot Trace</h3>
       </div>
-
-      <div class="flex items-center justify-end gap-2 pt-1">
-        <button type="button" onclick="closeLogoutModal()" class="h-9 px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer">
-          Cancel
-        </button>
-        <button type="button" id="logout-confirm-btn" onclick="performLogout()" class="h-9 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-xs font-bold text-white transition shadow-xs cursor-pointer">
-          Yes, Logout
-        </button>
-      </div>
+      <button type="button" onclick="closeLotTraceModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
+    <div id="lotTraceModalBody" class="text-xs space-y-3 text-slate-700"></div>
+    <div class="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+      <button type="button"
+              id="filterByModalLotBtn"
+              class="px-3.5 py-2 rounded-xl border border-emerald-700 text-emerald-800 bg-emerald-50/70 hover:bg-emerald-100 text-xs font-semibold cursor-pointer">
+        Filter Table by This Lot
+      </button>
+      <button type="button" onclick="closeLotTraceModal()" class="px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold cursor-pointer">
+        Close
+      </button>
     </div>
   </div>
+</div>
 
-  <script>
-    (function initLogoutConfirmation() {
-      const modal = document.getElementById('logout-modal');
-      const card = document.getElementById('logout-modal-card');
-      if (!modal || !card) return;
+<!-- Edit Farmer Modal -->
+<div id="editFarmerModal"
+     style="display: none;"
+     class="fixed inset-0 z-50 items-center justify-center bg-slate-950/60 p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="editFarmerTitle">
+  <div class="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl border border-slate-200 max-h-[90vh] overflow-y-auto">
+    <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3 mb-4">
+      <div>
+        <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">RSBSA Registry</p>
+        <h3 id="editFarmerTitle" class="text-base font-bold text-slate-900 mt-0.5">Edit Farmer Record</h3>
+      </div>
+      <button type="button" onclick="closeEditFarmer()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
 
-      let pendingLogoutUrl = 'logout.php';
+    <form method="POST" class="space-y-3 text-sm">
+      <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="update_farmer">
+      <input type="hidden" name="active_tab" value="farmers">
+      <input type="hidden" name="farmer_id" id="editFarmerId">
 
-      window.openLogoutModal = function (targetHref = 'logout.php') {
-        pendingLogoutUrl = targetHref || 'logout.php';
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-      };
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">RSBSA Reference Number</label>
+        <input type="text" name="rsbsa_number" id="editRsbsa" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+      </div>
 
-      window.closeLogoutModal = function () {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-      };
+      <div class="grid grid-cols-3 gap-2">
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">First Name</label>
+          <input type="text" name="first_name" id="editFirst" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">Middle</label>
+          <input type="text" name="middle_name" id="editMiddle" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">Last Name</label>
+          <input type="text" name="last_name" id="editLast" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+        </div>
+      </div>
 
-      window.performLogout = function () {
-        window.location.assign(pendingLogoutUrl);
-      };
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Barangay</label>
+        <select name="barangay_id" id="editBrgy" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+          <?php foreach ($barangays_list as $b): ?>
+            <option value="<?= (int)$b['id'] ?>">#<?= (int)$b['brgy_number'] ?> — <?= htmlspecialchars($b['name']) ?></option>
+          <?php endforeach; ?>
+        </select>
+      </div>
 
-      card.addEventListener('click', function (e) {
-        e.stopPropagation();
-      });
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Farmer Association</label>
+        <select name="association_id" id="editAssoc" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+          <option value="">Independent / Unaffiliated</option>
+          <?php foreach ($associations_list as $a): ?>
+            <option value="<?= (int)$a['id'] ?>">Cluster <?= (int)$a['cluster_number'] ?> — <?= htmlspecialchars($a['name']) ?></option>
+          <?php endforeach; ?>
+        </select>
+      </div>
 
-      document.querySelectorAll('a[href$="logout.php"]').forEach(link => {
-        link.addEventListener('click', function (e) {
-          e.preventDefault();
-          openLogoutModal(this.getAttribute('href') || 'logout.php');
-        });
-      });
+      <div class="grid grid-cols-2 gap-2">
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">Farm Area (ha)</label>
+          <input type="number" step="0.01" min="0" name="farm_area_ha" id="editArea" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">Ecosystem</label>
+          <select name="ecosystem_type" id="editEco" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+            <option value="Irrigated">Irrigated</option>
+            <option value="Rainfed-Lowland">Rainfed-Lowland</option>
+            <option value="Rainfed-Upland">Rainfed-Upland</option>
+          </select>
+        </div>
+      </div>
 
-      modal.addEventListener('click', function () {
-        closeLogoutModal();
-      });
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Contact Number</label>
+        <input type="text" name="contact_number" id="editContact" placeholder="09XXXXXXXXX" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-700">
+      </div>
 
-      document.addEventListener('keydown', function (e) {
-        if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
-          closeLogoutModal();
+      <div class="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+        <button type="button" onclick="closeEditFarmer()" class="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700 cursor-pointer">Cancel</button>
+        <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-semibold cursor-pointer">Save Changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Delete Farmer Confirmation Modal -->
+<div id="deleteFarmerModal"
+     style="display: none;"
+     class="fixed inset-0 z-50 items-center justify-center bg-slate-950/60 p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="deleteFarmerTitle">
+  <div class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl border border-slate-200">
+    <div class="flex items-start gap-3.5">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-100 text-red-700">
+        <i data-lucide="trash-2" class="w-5 h-5"></i>
+      </div>
+      <div>
+        <h3 id="deleteFarmerTitle" class="text-base font-semibold text-slate-900">Delete Farmer Record?</h3>
+        <p class="mt-1 text-sm text-slate-600">
+          You are about to delete <strong id="deleteFarmerName"></strong>
+          (<span id="deleteFarmerRsbsa" class="font-mono text-xs"></span>). This cannot be undone.
+          Farmers with seed distribution history cannot be deleted &mdash; use Deactivate for those.
+        </p>
+      </div>
+    </div>
+    <form method="POST" class="mt-6 flex items-center justify-end gap-2.5">
+      <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="delete_farmer">
+      <input type="hidden" name="active_tab" value="farmers">
+      <input type="hidden" name="farmer_id" id="deleteFarmerId">
+      <button type="button" onclick="closeDeleteFarmer()" class="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">Cancel</button>
+      <button type="submit" class="rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 cursor-pointer">Yes, Delete</button>
+    </form>
+  </div>
+</div>
+
+<!-- Logout Confirmation Modal -->
+<div id="logoutConfirmModal"
+     style="display: none;"
+     class="fixed inset-0 z-50 items-center justify-center bg-slate-950/60 p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="logoutModalTitle">
+  <div class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl border border-slate-200">
+    <div class="flex items-start gap-3.5">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+        <i data-lucide="log-out" class="w-5 h-5"></i>
+      </div>
+      <div>
+        <h3 id="logoutModalTitle" class="text-base font-semibold text-slate-900">
+          Confirm Sign Out
+        </h3>
+        <p class="mt-1 text-sm text-slate-600">
+          Are you sure you want to log out of your current OMAg Labo session? Any unsaved form changes will be lost.
+        </p>
+      </div>
+    </div>
+
+    <div class="mt-6 flex items-center justify-end gap-2.5">
+      <button type="button"
+              id="cancelLogoutBtn"
+              class="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer">
+        Cancel
+      </button>
+      <a id="confirmLogoutBtn"
+         href="login.php?action=logout"
+         class="rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 transition">
+        Yes, Log Out
+      </a>
+    </div>
+  </div>
+</div>
+
+<script>
+  lucide.createIcons();
+
+  const tabTitles = {
+    overview: 'Executive Overview & GIS Map',
+    inventory: 'Seed Inventory & Viability Control',
+    distribution: 'Ecosystem Seed Recommendation & Release',
+    traceability: 'End-to-End Lot Number Traceability',
+    feedback: 'Farmer Feedback & Field Monitoring',
+    farmers: 'RSBSA Farmer Registry Oversight',
+    reports: 'Municipal Financial & Status Reports',
+    notifications: 'Automated Viability & Testing Alerts',
+    masterdata: 'Master Data & Reference Configuration',
+    users: 'User & Access Management'
+  };
+
+  function toggleMobileSidebar(show) {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    if (!sidebar || !backdrop) return;
+    if (show) {
+      sidebar.classList.remove('-translate-x-full');
+      backdrop.classList.remove('hidden');
+    } else {
+      sidebar.classList.add('-translate-x-full');
+      backdrop.classList.add('hidden');
+    }
+  }
+
+  function switchTab(tabKey, btnEl) {
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    const target = document.getElementById('tab-' + tabKey);
+    if (target) target.classList.add('active');
+    if (btnEl) btnEl.classList.add('active');
+    document.getElementById('pageTitle').textContent = tabTitles[tabKey] || 'Admin Console';
+    toggleMobileSidebar(false);
+    if (tabKey === 'overview' && window.laboMapInstance) {
+      setTimeout(() => window.laboMapInstance.invalidateSize(), 150);
+    }
+  }
+
+  // Ecosystem Doughnut Chart
+  const ctx = document.getElementById('ecosystemChart').getContext('2d');
+  new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: ['Irrigated', 'Rainfed-Upland', 'Rainfed-Lowland'],
+      datasets: [{
+        data: [<?= round($eco_irr, 2) ?>, <?= round($eco_upl, 2) ?>, <?= round($eco_low, 2) ?>],
+        backgroundColor: ['#059669', '#0284c7', '#d97706'],
+        borderWidth: 2,
+        borderColor: '#ffffff'
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: {
+          position: 'bottom',
+          labels: { boxWidth: 10, padding: 14, font: { size: 11, family: 'Inter' } }
         }
-      });
-    })();
-  </script>
+      },
+      cutout: '68%'
+    }
+  });
+
+  // Leaflet GIS Map of Labo, Camarines Norte (Centered at 14.1558° N, 122.8300° E)
+  const barangaysData = <?= json_encode($financial_report) ?>;
+  const varietiesData = <?= json_encode($varieties_list) ?>;
+
+  window.laboMapInstance = L.map('laboMap').setView([14.1558, 122.8300], 11);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(window.laboMapInstance);
+
+  barangaysData.forEach((b, idx) => {
+    const angle = (idx / barangaysData.length) * Math.PI * 2;
+    const radius = 0.015 + ((idx % 5) * 0.016);
+    const lat = 14.1558 + Math.sin(angle) * radius;
+    const lng = 122.8300 + Math.cos(angle) * radius;
+
+    let color = '#64748b';
+    if (b.dominant_ecosystem === 'Irrigated') color = '#059669';
+    else if (b.dominant_ecosystem === 'Rainfed-Lowland') color = '#d97706';
+    else if (b.dominant_ecosystem === 'Rainfed-Upland') color = '#0284c7';
+
+    L.circleMarker([lat, lng], {
+      radius: Math.max(6, Math.min(16, Math.sqrt(parseFloat(b.total_ha) || 1) * 1.1)),
+      fillColor: color,
+      color: '#ffffff',
+      weight: 1.5,
+      fillOpacity: 0.88
+    }).addTo(window.laboMapInstance).bindPopup(`
+      <div style="font-family:Inter,sans-serif;font-size:12px;min-width:185px;">
+        <strong>#${b.brgy_number} ${b.barangay_name}</strong><br>
+        <span style="color:${color};font-weight:600;">${b.dominant_ecosystem}</span><br><hr style="margin:4px 0;">
+        Irrigated: <b>${parseFloat(b.irrigated_ha).toFixed(2)} ha</b><br>
+        Rainfed-Low: <b>${parseFloat(b.rainfed_lowland_ha).toFixed(2)} ha</b><br>
+        Rainfed-Up: <b>${parseFloat(b.rainfed_upland_ha).toFixed(2)} ha</b><br>
+        Distributed: <b>${b.total_bags_distributed} bags</b> (₱${parseFloat(b.total_cost_php).toLocaleString()})
+      </div>
+    `);
+  });
+
+  // ----------------------------------------------------------------------
+  // ALERTS TAB
+  // ----------------------------------------------------------------------
+  function filterAlerts() {
+    const query = (document.getElementById('alertSearchInput')?.value || '').trim().toLowerCase();
+    const typeVal = document.getElementById('alertTypeFilter')?.value || 'ALL';
+    const statusVal = document.getElementById('alertStatusFilter')?.value || 'ALL';
+
+    document.querySelectorAll('#alertsList .alert-item').forEach(el => {
+      const matchesQuery = !query || (el.dataset.search || '').includes(query);
+      const matchesType = typeVal === 'ALL' || el.dataset.type === typeVal;
+      const isOverdue = el.dataset.overdue === '1';
+      const status = el.dataset.status;
+
+      let matchesStatus = true;
+      if (statusVal === 'UNRESOLVED') matchesStatus = status === 'UNRESOLVED';
+      else if (statusVal === 'OVERDUE') matchesStatus = isOverdue;
+      else if (statusVal === 'RESOLVED') matchesStatus = status === 'RESOLVED';
+
+      el.style.display = (matchesQuery && matchesType && matchesStatus) ? '' : 'none';
+    });
+
+    syncBulkAlertState();
+  }
+
+  function resetAlertFilters() {
+    const searchEl = document.getElementById('alertSearchInput');
+    const typeEl = document.getElementById('alertTypeFilter');
+    const statusEl = document.getElementById('alertStatusFilter');
+    if (searchEl) searchEl.value = '';
+    if (typeEl) typeEl.value = 'ALL';
+    if (statusEl) statusEl.value = 'ALL';
+    filterAlerts();
+  }
+
+  function toggleAllAlertCheckboxes(checked) {
+    document.querySelectorAll('#alertsList .alert-item').forEach(item => {
+      if (item.style.display === 'none') return;
+      const cb = item.querySelector('.alert-checkbox');
+      if (cb) cb.checked = checked;
+    });
+    syncBulkAlertState();
+  }
+
+  function syncBulkAlertState() {
+    const checkedBoxes = Array.from(document.querySelectorAll('#alertsList .alert-checkbox:checked'));
+    const countEl = document.getElementById('selectedAlertCount');
+    const btnEl = document.getElementById('bulkResolveBtn');
+    const selectAllEl = document.getElementById('selectAllAlerts');
+
+    if (countEl) countEl.textContent = String(checkedBoxes.length);
+    if (btnEl) btnEl.disabled = checkedBoxes.length === 0;
+
+    if (selectAllEl) {
+      const visibleUnresolved = Array.from(document.querySelectorAll('#alertsList .alert-item'))
+        .filter(item => item.style.display !== 'none' && item.querySelector('.alert-checkbox'))
+        .map(item => item.querySelector('.alert-checkbox'));
+      selectAllEl.checked = visibleUnresolved.length > 0 && visibleUnresolved.every(cb => cb.checked);
+    }
+  }
+
+  function resolveSingleAlert(alertId, isOverdue) {
+    if (isOverdue) {
+      const ok = confirm('This alert is marked OVERDUE. Are you sure you want to mark it as resolved without logging a new test first?');
+      if (!ok) return;
+    }
+    const form = document.getElementById('singleAlertResolveForm');
+    const idInput = document.getElementById('singleAlertIdInput');
+    if (form && idInput) {
+      idInput.value = String(alertId);
+      form.submit();
+    }
+  }
+
+  function confirmBulkResolve() {
+    const checkedCount = document.querySelectorAll('#alertsList .alert-checkbox:checked').length;
+    if (checkedCount === 0) return false;
+    return confirm(`Mark ${checkedCount} selected alert(s) as resolved?`);
+  }
+
+  function jumpToViabilityTest(lotId) {
+    const invBtn = Array.from(document.querySelectorAll('.nav-btn'))
+      .find(btn => btn.getAttribute('onclick')?.includes("'inventory'"));
+    switchTab('inventory', invBtn || null);
+
+    const lotSelect = document.querySelector('#tab-inventory select[name="seed_lot_id"]');
+    if (lotSelect) {
+      lotSelect.value = String(lotId);
+      lotSelect.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      lotSelect.focus();
+    }
+  }
+
+  syncBulkAlertState();
+
+  // Open active tab on page load if returned from a POST action
+  const initialActiveTab = <?= json_encode($active_tab) ?>;
+  if (initialActiveTab && initialActiveTab !== 'overview') {
+    const matchingNavBtn = Array.from(document.querySelectorAll('.nav-btn'))
+      .find(btn => btn.getAttribute('onclick')?.includes(`'${initialActiveTab}'`));
+    switchTab(initialActiveTab, matchingNavBtn || null);
+  }
+
+  // ----------------------------------------------------------------------
+  // RECOMMENDATION & RELEASE
+  // ----------------------------------------------------------------------
+  function getSuitableVarietiesForEcosystem(eco) {
+    return varietiesData.filter(v => {
+      if (eco === 'Irrigated') return parseInt(v.suitable_irrigated) === 1;
+      if (eco === 'Rainfed-Lowland') return parseInt(v.suitable_rainfed_lowland) === 1;
+      if (eco === 'Rainfed-Upland') return parseInt(v.suitable_rainfed_upland) === 1;
+      return false;
+    });
+  }
+
+  function updateRecommendation(syncedFromFarmer = false, farmerEcosystem = null) {
+    const sel = document.getElementById('recBarangaySelect');
+    if (!sel) return;
+    const opt = sel.options[sel.selectedIndex];
+    const irr = parseFloat(opt.dataset.irr || '0');
+    const low = parseFloat(opt.dataset.low || '0');
+    const upl = parseFloat(opt.dataset.upl || '0');
+    const brgyDom = opt.dataset.dom || 'None';
+    const activeEco = farmerEcosystem || brgyDom;
+
+    const syncPill = document.getElementById('syncStatusPill');
+    if (syncPill) {
+      syncPill.classList.toggle('hidden', !syncedFromFarmer);
+    }
+
+    const suitable = getSuitableVarietiesForEcosystem(activeEco);
+    const unsuitable = varietiesData.filter(v => !suitable.includes(v));
+
+    let html = `
+      <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-200 pb-2">
+        <div>
+          <span class="font-bold text-slate-900">${opt.dataset.name}</span>
+          ${farmerEcosystem && farmerEcosystem !== brgyDom
+            ? `<span class="block text-[11px] text-slate-500">Barangay Dominant: ${brgyDom} &bull; Farmer Parcel: <b>${farmerEcosystem}</b></span>`
+            : ''}
+        </div>
+        <span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">${activeEco}</span>
+      </div>
+      <div class="grid grid-cols-3 gap-2 text-center py-1">
+        <div class="bg-white p-2 rounded-lg border border-slate-200"><span class="block text-[10px] text-slate-400">Irrigated</span><b>${irr.toFixed(2)} ha</b></div>
+        <div class="bg-white p-2 rounded-lg border border-slate-200"><span class="block text-[10px] text-slate-400">Rainfed-Low</span><b>${low.toFixed(2)} ha</b></div>
+        <div class="bg-white p-2 rounded-lg border border-slate-200"><span class="block text-[10px] text-slate-400">Rainfed-Up</span><b>${upl.toFixed(2)} ha</b></div>
+      </div>
+      <div>
+        <p class="font-semibold text-emerald-800 mb-1.5">Recommended Varieties for ${activeEco}:</p>
+        <div class="flex flex-wrap gap-1.5">
+          ${suitable.length
+            ? suitable.map(v => `<button type="button" data-variety="${String(v.variety_name).replace(/"/g, '&quot;')}" onclick="selectLotByVariety(this.dataset.variety)" title="Click to select a viable lot of ${String(v.variety_name).replace(/"/g, '&quot;')}" class="px-2.5 py-1 rounded-md bg-emerald-800 hover:bg-emerald-900 text-white font-medium transition cursor-pointer">${v.variety_name} (${v.seed_type})</button>`).join('')
+            : '<span class="text-slate-400">No active rice area recorded</span>'}
+        </div>
+      </div>
+    `;
+
+    if (unsuitable.length && activeEco !== 'None') {
+      html += `
+        <div class="pt-1">
+          <p class="font-semibold text-red-700 mb-1">Not Recommended for ${activeEco}:</p>
+          <p class="text-slate-500">${unsuitable.map(v => v.variety_name).join(', ')}</p>
+        </div>
+      `;
+    }
+    document.getElementById('recResultBox').innerHTML = html;
+  }
+
+  function selectLotByVariety(varietyName) {
+    const lotSel = document.getElementById('distLotSelect');
+    if (!lotSel) return;
+    const match = Array.from(lotSel.options).find(
+      opt => !opt.hidden && (opt.dataset.variety || '').toLowerCase() === varietyName.toLowerCase()
+    );
+    if (match) {
+      lotSel.value = match.value;
+      onFarmerOrLotChange();
+    } else {
+      alert(`No viable stock currently available for ${varietyName}.`);
+    }
+  }
+
+  let currentSuggestedBags = 2;
+  let currentMaxCapBags = 10;
+
+  function onFarmerSelected() {
+    const farmerSel = document.getElementById('distFarmerSelect');
+    const brgySel = document.getElementById('recBarangaySelect');
+    const bagsInput = document.getElementById('bagsReleasedInput');
+    if (!farmerSel || !brgySel) return;
+
+    const fOpt = farmerSel.options[farmerSel.selectedIndex];
+    if (fOpt && fOpt.value) {
+      if (fOpt.dataset.brgyId) {
+        brgySel.value = fOpt.dataset.brgyId;
+      }
+      const eco = fOpt.dataset.eco || null;
+      updateRecommendation(true, eco);
+
+      // Smart allocation (2 bags/ha standard seeding rate) & seasonal cap
+      const area = parseFloat(fOpt.dataset.area || '1');
+      currentSuggestedBags = Math.max(1, Math.round(area * 2));
+      currentMaxCapBags = Math.max(2, Math.min(20, Math.ceil(area * 2) + 2));
+
+      if (bagsInput) {
+        bagsInput.value = String(currentSuggestedBags);
+      }
+    } else {
+      updateRecommendation(false, null);
+    }
+
+    filterLotOptions();
+    onFarmerOrLotChange();
+  }
+
+  function applyRecommendedBagCap() {
+    const bagsInput = document.getElementById('bagsReleasedInput');
+    if (bagsInput) {
+      bagsInput.value = String(currentSuggestedBags);
+      onFarmerOrLotChange();
+    }
+  }
+
+  function filterFarmerOptions() {
+    const q = (document.getElementById('farmerQuickFilter')?.value || '').trim().toLowerCase();
+    const farmerSel = document.getElementById('distFarmerSelect');
+    if (!farmerSel) return;
+
+    Array.from(farmerSel.options).forEach((opt, idx) => {
+      if (idx === 0) return; // keep placeholder
+      opt.hidden = q !== '' && !opt.textContent.toLowerCase().includes(q);
+    });
+  }
+
+  function filterLotOptions() {
+    const q = (document.getElementById('lotQuickFilter')?.value || '').trim().toLowerCase();
+    const recOnly = document.getElementById('recommendedLotsOnlyToggle')?.checked || false;
+    const lotSel = document.getElementById('distLotSelect');
+    const farmerSel = document.getElementById('distFarmerSelect');
+    const brgySel = document.getElementById('recBarangaySelect');
+    if (!lotSel) return;
+
+    const fOpt = farmerSel?.options[farmerSel.selectedIndex];
+    const bOpt = brgySel?.options[brgySel.selectedIndex];
+    const activeEco = (fOpt && fOpt.value) ? (fOpt.dataset.eco || '') : (bOpt?.dataset.dom || '');
+    const suitableNames = new Set(
+      getSuitableVarietiesForEcosystem(activeEco).map(v => (v.variety_name || '').toLowerCase())
+    );
+
+    let firstVisible = null;
+    Array.from(lotSel.options).forEach(opt => {
+      if (!opt.value) return;
+      const matchesText = q === '' || opt.textContent.toLowerCase().includes(q);
+      const matchesRec = !recOnly || suitableNames.size === 0 || suitableNames.has((opt.dataset.variety || '').toLowerCase());
+      const visible = matchesText && matchesRec;
+      opt.hidden = !visible;
+      if (visible && !firstVisible) firstVisible = opt;
+    });
+
+    if (lotSel.selectedOptions[0]?.hidden && firstVisible) {
+      lotSel.value = firstVisible.value;
+    }
+    onFarmerOrLotChange();
+  }
+
+  function onFarmerOrLotChange() {
+    const farmerSel = document.getElementById('distFarmerSelect');
+    const lotSel = document.getElementById('distLotSelect');
+    const bagsInput = document.getElementById('bagsReleasedInput');
+    const brgySel = document.getElementById('recBarangaySelect');
+
+    const bannerEl = document.getElementById('farmerContextBanner');
+    const bannerTextEl = document.getElementById('farmerContextText');
+    const capTextEl = document.getElementById('bagCapGuidanceText');
+    const lotMetaEl = document.getElementById('lotMetaStrip');
+    const warnEl = document.getElementById('suitabilityWarning');
+    const capWarnEl = document.getElementById('capOverWarning');
+    const weightEl = document.getElementById('estWeightText');
+    const valueEl = document.getElementById('estValueText');
+    const remEl = document.getElementById('remStockText');
+    const submitBtn = document.getElementById('releaseSubmitBtn');
+
+    const fOpt = farmerSel?.options[farmerSel.selectedIndex];
+    const lOpt = lotSel?.options[lotSel.selectedIndex];
+    const bOpt = brgySel?.options[brgySel.selectedIndex];
+
+    const bags = Math.max(0, parseInt(bagsInput?.value || '0', 10) || 0);
+    const avail = lOpt ? parseInt(lOpt.dataset.avail || '0', 10) : 0;
+    const weightPerBag = lOpt ? parseFloat(lOpt.dataset.weight || '0') : 0;
+    const costPerBag = lOpt ? parseFloat(lOpt.dataset.cost || '0') : 0;
+
+    if (weightEl) weightEl.textContent = `${(bags * weightPerBag).toFixed(2)} kg`;
+    if (valueEl) valueEl.textContent = `₱${(bags * costPerBag).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    if (remEl) {
+      const remaining = avail - bags;
+      remEl.textContent = (lOpt && lOpt.value) ? `${remaining} bags` : '—';
+      remEl.className = remaining < 0 ? 'text-sm text-red-600 font-bold' : 'text-sm text-slate-900 font-bold';
+    }
+    if (submitBtn) {
+      submitBtn.disabled = (!lOpt || !lOpt.value || bags <= 0 || bags > avail);
+    }
+
+    // Lot FIFO & Viability Strip
+    if (lotMetaEl && lOpt && lOpt.value) {
+      const isFifo = lOpt.dataset.fifo === '1';
+      lotMetaEl.innerHTML = `
+        <span>${isFifo ? '<strong class="text-emerald-700">FIFO Recommended Lot</strong> &bull; ' : ''}Germination: <strong>${lOpt.dataset.viab}%</strong> &bull; Next Test Due: <strong>${lOpt.dataset.due}</strong></span>
+        <span>Unit Cost: <strong>₱${costPerBag.toLocaleString()}</strong> / ${weightPerBag}kg bag</span>
+      `;
+    } else if (lotMetaEl) {
+      lotMetaEl.innerHTML = '';
+    }
+
+    // Farmer Guidance Banner & Cap Check
+    if (fOpt && fOpt.value && bannerEl && bannerTextEl && capTextEl) {
+      const area = parseFloat(fOpt.dataset.area || '0');
+      const eco = fOpt.dataset.eco || '';
+      const fBrgy = fOpt.dataset.brgyName || '';
+      bannerTextEl.innerHTML = `<strong>${fBrgy}</strong> &bull; Ecosystem: <strong>${eco}</strong> &bull; Registered Area: <strong>${area.toFixed(2)} ha</strong>`;
+      capTextEl.innerHTML = `OMAg Allocation Guide (2 bags/ha): <strong>${currentSuggestedBags} bag(s)</strong> suggested &bull; Seasonal Cap Threshold: <strong>${currentMaxCapBags} bag(s)</strong>`;
+      bannerEl.classList.remove('hidden');
+
+      if (capWarnEl) {
+        if (bags > currentMaxCapBags) {
+          capWarnEl.textContent = `Allocation Warning: ${bags} bags exceeds the ${currentMaxCapBags}-bag seasonal guidance cap for ${area.toFixed(2)} ha.`;
+          capWarnEl.classList.remove('hidden');
+        } else {
+          capWarnEl.classList.add('hidden');
+        }
+      }
+    } else {
+      if (bannerEl) bannerEl.classList.add('hidden');
+      if (capWarnEl) capWarnEl.classList.add('hidden');
+    }
+
+    // Ecosystem Suitability Warning
+    const activeEco = (fOpt && fOpt.value) ? (fOpt.dataset.eco || '') : (bOpt?.dataset.dom || '');
+    if (warnEl && lOpt && lOpt.value && activeEco && activeEco !== 'None') {
+      const lotVarietyName = (lOpt.dataset.variety || '').toLowerCase();
+      const suitable = getSuitableVarietiesForEcosystem(activeEco);
+      const isSuitable = suitable.some(v => (v.variety_name || '').toLowerCase() === lotVarietyName);
+
+      if (!isSuitable) {
+        warnEl.textContent = `Ecosystem Alert: "${lOpt.dataset.variety}" is not listed as suitable for ${activeEco} farms. Verify before confirming release.`;
+        warnEl.classList.remove('hidden');
+      } else {
+        warnEl.classList.add('hidden');
+      }
+    } else if (warnEl) {
+      warnEl.classList.add('hidden');
+    }
+  }
+
+  function printReleaseReceipt() {
+    const receipt = document.getElementById('releaseReceiptCard');
+    if (!receipt) return;
+    const win = window.open('', '_blank', 'width=760,height=620');
+    if (!win) { alert('Please allow pop-ups to print the release slip.'); return; }
+    win.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>OMAg Labo Seed Release Receipt</title>
+        <style>
+          body { font-family: Arial, sans-serif; padding: 28px; color: #0f172a; }
+          .header { border-bottom: 2px solid #064e3b; padding-bottom: 12px; margin-bottom: 18px; }
+          .header h1 { margin: 0; font-size: 18px; color: #064e3b; }
+          .header p { margin: 4px 0 0; font-size: 12px; color: #475569; }
+          .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; font-size: 13px; }
+          .grid > div { border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; }
+          .grid p { margin: 4px 0; }
+          .sign { margin-top: 42px; display: flex; justify-content: space-between; font-size: 12px; }
+          .line { border-top: 1px solid #334155; width: 220px; padding-top: 4px; text-align: center; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
+          <h1>OFFICE OF THE MUNICIPAL AGRICULTURIST — LABO, CAMARINES NORTE</h1>
+          <p>Palay Seed Distribution &amp; Traceability System &bull; Official Release Acknowledgment Slip</p>
+        </div>
+        ${receipt.querySelector('.grid').outerHTML}
+        <div class="sign">
+          <div class="line">Farmer / Representative Signature</div>
+          <div class="line">OMAg Releasing Officer Signature</div>
+        </div>
+        <script>window.onload = function(){ window.print(); };<\/script>
+      </body>
+      </html>
+    `);
+    win.document.close();
+  }
+
+  updateRecommendation();
+  onFarmerOrLotChange();
+
+  // ----------------------------------------------------------------------
+  // LOT TRACEABILITY
+  // ----------------------------------------------------------------------
+  const lotChainData = <?= json_encode($lotLookupMap) ?>;
+  const OMAG_LOGO = <?= json_encode($OMAG_LOGO) ?>;
+
+  function filterTraceTable() {
+    const q = (document.getElementById('traceSearch')?.value || '').trim().toLowerCase();
+    const brgyFilter = document.getElementById('traceBarangayFilter')?.value || 'ALL';
+    const varFilter = document.getElementById('traceVarietyFilter')?.value || 'ALL';
+    const seasonFilter = document.getElementById('traceSeasonFilter')?.value || 'ALL';
+
+    let visibleCount = 0;
+    let totalBags = 0;
+    let totalWeight = 0;
+    let totalCost = 0;
+
+    document.querySelectorAll('#traceTable tbody tr.trace-row').forEach(tr => {
+      const matchesText = !q || tr.textContent.toLowerCase().includes(q);
+      const matchesBrgy = brgyFilter === 'ALL' || tr.dataset.barangay === brgyFilter;
+      const matchesVar = varFilter === 'ALL' || tr.dataset.variety === varFilter;
+      const matchesSeason = seasonFilter === 'ALL' || tr.dataset.season === seasonFilter;
+
+      const show = matchesText && matchesBrgy && matchesVar && matchesSeason;
+      tr.style.display = show ? '' : 'none';
+
+      if (show) {
+        visibleCount++;
+        if (tr.dataset.status === 'Cancelled') return; // cancelled releases don't count toward totals
+        totalBags += parseInt(tr.dataset.bags || '0', 10);
+        totalWeight += parseFloat(tr.dataset.weight || '0');
+        totalCost += parseFloat(tr.dataset.cost || '0');
+      }
+    });
+
+    const countEl = document.getElementById('traceCountSummary');
+    const bagsEl = document.getElementById('traceBagsSummary');
+    const weightEl = document.getElementById('traceWeightSummary');
+    const valueEl = document.getElementById('traceValueSummary');
+
+    if (countEl) countEl.textContent = String(visibleCount);
+    if (bagsEl) bagsEl.textContent = `${totalBags.toLocaleString()} bags`;
+    if (weightEl) weightEl.textContent = `${totalWeight.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`;
+    if (valueEl) valueEl.textContent = `₱${totalCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function resetTraceFilters() {
+    const searchEl = document.getElementById('traceSearch');
+    const brgyEl = document.getElementById('traceBarangayFilter');
+    const varEl = document.getElementById('traceVarietyFilter');
+    const seasonEl = document.getElementById('traceSeasonFilter');
+    if (searchEl) searchEl.value = '';
+    if (brgyEl) brgyEl.value = 'ALL';
+    if (varEl) varEl.value = 'ALL';
+    if (seasonEl) seasonEl.value = 'ALL';
+    filterTraceTable();
+  }
+
+  function openLotTraceModal(lotNumber) {
+    const modal = document.getElementById('lotTraceModal');
+    const titleEl = document.getElementById('lotTraceModalTitle');
+    const bodyEl = document.getElementById('lotTraceModalBody');
+    const filterBtn = document.getElementById('filterByModalLotBtn');
+    if (!modal || !titleEl || !bodyEl) return;
+
+    const lot = lotChainData[lotNumber];
+    const matchingRows = Array.from(document.querySelectorAll('#traceTable tbody tr.trace-row'))
+      .filter(tr => tr.dataset.lotNumber === lotNumber && tr.dataset.status !== 'Cancelled');
+
+    const releasedBags = matchingRows.reduce((sum, tr) => sum + parseInt(tr.dataset.bags || '0', 10), 0);
+    const releasedValue = matchingRows.reduce((sum, tr) => sum + parseFloat(tr.dataset.cost || '0'), 0);
+    const distinctBarangays = new Set(matchingRows.map(tr => tr.dataset.barangay).filter(Boolean)).size;
+
+    titleEl.textContent = `Lot Trace: ${lotNumber}`;
+
+    if (!lot) {
+      bodyEl.innerHTML = `<p class="text-slate-500">Lot metadata not found in current inventory. Releases recorded under this lot: <strong>${matchingRows.length}</strong> (${releasedBags} bags across ${distinctBarangays} barangay(s)).</p>`;
+    } else {
+      bodyEl.innerHTML = `
+        <div class="grid grid-cols-2 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200/80">
+          <div><span class="text-slate-400 block text-[10px] uppercase">Variety</span><strong>${lot.variety_name} (${lot.seed_type})</strong></div>
+          <div><span class="text-slate-400 block text-[10px] uppercase">Viability Status</span><strong>${lot.viability_status} (${lot.viability_percentage}%)</strong></div>
+          <div><span class="text-slate-400 block text-[10px] uppercase">Source / Supplier</span><strong>${lot.source_supplier}</strong></div>
+          <div><span class="text-slate-400 block text-[10px] uppercase">Next Test Due</span><strong>${lot.next_test_due_date || '—'}</strong></div>
+          <div><span class="text-slate-400 block text-[10px] uppercase">Received / Remaining</span><strong>${lot.total_bags_received} / ${lot.available_bags} bags</strong></div>
+          <div><span class="text-slate-400 block text-[10px] uppercase">Downstream Releases</span><strong>${matchingRows.length} tx (${releasedBags} bags &bull; ₱${releasedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })})</strong></div>
+          <div class="col-span-2"><span class="text-slate-400 block text-[10px] uppercase">Received / Last Tested</span><strong>Received: ${lot.date_received || '—'} &bull; Last Tested: ${lot.last_tested_date || '—'} &bull; Barangays Reached: ${distinctBarangays}</strong></div>
+        </div>
+      `;
+    }
+
+    if (filterBtn) {
+      filterBtn.onclick = function () {
+        const searchEl = document.getElementById('traceSearch');
+        if (searchEl) {
+          searchEl.value = lotNumber;
+          filterTraceTable();
+        }
+        closeLotTraceModal();
+      };
+    }
+
+    modal.style.display = 'flex';
+  }
+
+  function closeLotTraceModal() {
+    const modal = document.getElementById('lotTraceModal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function printTraceRowSlip(item) {
+    if (!item) return;
+    const win = window.open('', '_blank', 'width=760,height=620');
+    if (!win) { alert('Please allow pop-ups to print the release slip.'); return; }
+    win.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>OMAg Labo Release Slip — ${item.release_code}</title>
+        <style>
+          body { font-family: Arial, sans-serif; padding: 28px; color: #0f172a; }
+          .header { border-bottom: 2px solid #064e3b; padding-bottom: 12px; margin-bottom: 18px; }
+          .header h1 { margin: 0; font-size: 17px; color: #064e3b; }
+          .header p { margin: 4px 0 0; font-size: 12px; color: #475569; }
+          .meta { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 14px; background: #f8fafc; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0; }
+          .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; font-size: 13px; }
+          .box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; }
+          .box h3 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; color: #64748b; }
+          .row { margin: 5px 0; }
+          .sign { margin-top: 44px; display: flex; justify-content: space-between; font-size: 12px; }
+          .line { border-top: 1px solid #334155; width: 220px; padding-top: 4px; text-align: center; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
+          <h1>OFFICE OF THE MUNICIPAL AGRICULTURIST — LABO, CAMARINES NORTE</h1>
+          <p>Palay Seed Distribution &amp; Traceability System &bull; Release Acknowledgment Slip</p>
+        </div>
+        <div class="meta">
+          <div><strong>Release Code:</strong> ${item.release_code}</div>
+          <div><strong>Date Distributed:</strong> ${item.date}</div>
+          <div><strong>Status:</strong> ${item.status}</div>
+        </div>
+        <div class="grid">
+          <div class="box">
+            <h3>Beneficiary &amp; Location</h3>
+            <div class="row"><strong>Farmer:</strong> ${item.farmer}</div>
+            <div class="row"><strong>RSBSA No.:</strong> ${item.rsbsa}</div>
+            <div class="row"><strong>Barangay:</strong> ${item.barangay}</div>
+            <div class="row"><strong>Season:</strong> ${item.season || '—'}</div>
+          </div>
+          <div class="box">
+            <h3>Seed Lot &amp; Allocation</h3>
+            <div class="row"><strong>Lot Number:</strong> ${item.lot_number}</div>
+            <div class="row"><strong>Variety:</strong> ${item.variety} ${item.seed_type ? '(' + item.seed_type + ')' : ''}</div>
+            <div class="row"><strong>Quantity:</strong> ${item.bags} bags (${Number(item.weight_kg || 0).toFixed(2)} kg)</div>
+            <div class="row"><strong>Subsidy Value:</strong> &#8369;${Number(item.value_php || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+          </div>
+        </div>
+        <div class="sign">
+          <div class="line">Farmer / Representative Signature</div>
+          <div class="line">OMAg Releasing Officer Signature</div>
+        </div>
+        <script>window.onload = function(){ window.print(); };<\/script>
+      </body>
+      </html>
+    `);
+    win.document.close();
+  }
+
+  function csvCell(val) {
+    return `"${String(val ?? '').replace(/"/g, '""')}"`;
+  }
+
+  function downloadCsv(filename, lines) {
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportTraceabilityCsv() {
+    const headers = ['Release Code', 'Season', 'Lot Number', 'Variety', 'Seed Type', 'Barangay', 'RSBSA Farmer', 'RSBSA Number', 'Bags Released', 'Total Weight (kg)', 'Value (PHP)', 'Date Distributed', 'Status'];
+    const lines = [headers.map(csvCell).join(',')];
+
+    document.querySelectorAll('#traceTable tbody tr.trace-row').forEach(tr => {
+      if (tr.style.display === 'none') return;
+      const tds = tr.querySelectorAll('td');
+      const seedType = tds[2]?.querySelector('span.block')?.textContent.trim() || '';
+      const variety = tds[2]?.querySelector('span.font-medium')?.textContent.trim() || tr.dataset.variety || '';
+      const barangay = tds[3]?.textContent.trim() || '';
+
+      lines.push([
+        tr.dataset.releaseCode, tr.dataset.seasonLabel, tr.dataset.lotNumber, variety, seedType,
+        barangay, tr.dataset.farmer, tr.dataset.rsbsa, tr.dataset.bags, tr.dataset.weight,
+        tr.dataset.cost, tr.dataset.date, tr.dataset.status
+      ].map(csvCell).join(','));
+    });
+
+    downloadCsv(`omag_labo_lot_traceability_${new Date().toISOString().slice(0, 10)}.csv`, lines);
+  }
+
+  filterTraceTable();
+
+  // ----------------------------------------------------------------------
+  // FINANCIAL & STATUS REPORT (filters, live totals, CSV export)
+  // ----------------------------------------------------------------------
+  function fmtNum(n, d = 2) {
+    return Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+
+  function filterFinancialReport() {
+    const q = (document.getElementById('reportSearchInput')?.value || '').trim().toLowerCase();
+    const eco = document.getElementById('reportEcoFilter')?.value || 'ALL';
+    const act = document.getElementById('reportActivityFilter')?.value || 'ALL';
+
+    let count = 0, irr = 0, low = 0, upl = 0, tot = 0, srv = 0, bags = 0, wt = 0, cost = 0;
+
+    document.querySelectorAll('#financialReportTable tbody tr.rep-row').forEach(tr => {
+      const d = tr.dataset;
+      const name = (d.brgyName || '').toLowerCase();
+      const num = String(d.brgyNum || '');
+      const rowBags = parseInt(d.bags || '0', 10);
+
+      const matchesQ = !q || name.includes(q) || num === q || ('#' + num) === q;
+      const matchesEco = eco === 'ALL' || d.eco === eco;
+      let matchesAct = true;
+      if (act === 'WITH_DIST') matchesAct = rowBags > 0;
+      else if (act === 'ZERO_DIST') matchesAct = rowBags === 0;
+
+      const show = matchesQ && matchesEco && matchesAct;
+      tr.style.display = show ? '' : 'none';
+
+      if (show) {
+        count++;
+        irr += parseFloat(d.irr || '0');
+        low += parseFloat(d.low || '0');
+        upl += parseFloat(d.upl || '0');
+        tot += parseFloat(d.tot || '0');
+        srv += parseInt(d.srv || '0', 10);
+        bags += rowBags;
+        wt += parseFloat(d.wt || '0');
+        cost += parseFloat(d.cost || '0');
+      }
+    });
+
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    set('repFootCount', String(count));
+    set('repFootIrr', fmtNum(irr));
+    set('repFootLow', fmtNum(low));
+    set('repFootUpl', fmtNum(upl));
+    set('repFootTot', fmtNum(tot));
+    set('repFootSrv', fmtNum(srv, 0));
+    set('repFootBags', fmtNum(bags, 0));
+    set('repFootWt', fmtNum(wt));
+    set('repFootCost', '₱' + fmtNum(cost));
+
+    set('repSummaryArea', `${fmtNum(tot)} ha`);
+    set('repSummaryEco', `Irr: ${fmtNum(irr, 1)} • RL: ${fmtNum(low, 1)} • RU: ${fmtNum(upl, 1)}`);
+    set('repSummaryServed', `${fmtNum(srv, 0)} farmers`);
+    set('repSummaryBrgyCount', String(count));
+    set('repSummaryBags', `${fmtNum(bags, 0)} bags`);
+    set('repSummaryWeight', `${fmtNum(wt)} kg total weight`);
+    set('repSummaryCost', '₱' + fmtNum(cost));
+    set('repSummaryAvg', `Avg. ₱${fmtNum(bags > 0 ? cost / bags : 0)} / bag`);
+  }
+
+  function resetFinancialReportFilters() {
+    const s = document.getElementById('reportSearchInput');
+    const e = document.getElementById('reportEcoFilter');
+    const a = document.getElementById('reportActivityFilter');
+    if (s) s.value = '';
+    if (e) e.value = 'ALL';
+    if (a) a.value = 'ALL';
+    filterFinancialReport();
+  }
+
+  function exportFinancialReportCsv() {
+    const headers = ['#', 'Barangay', 'Dominant Ecosystem', 'Irrigated (ha)', 'Rainfed-Lowland (ha)', 'Rainfed-Upland (ha)', 'Total Area (ha)', 'Farmers Served', 'Bags Distributed', 'Weight (kg)', 'Financial Value (PHP)'];
+    const lines = [headers.map(csvCell).join(',')];
+
+    document.querySelectorAll('#financialReportTable tbody tr.rep-row').forEach(tr => {
+      if (tr.style.display === 'none') return;
+      const d = tr.dataset;
+      lines.push([
+        d.brgyNum, d.brgyName, d.eco, d.irr, d.low, d.upl, d.tot, d.srv, d.bags, d.wt, d.cost
+      ].map(csvCell).join(','));
+    });
+
+    downloadCsv(`omag_labo_financial_status_report_${new Date().toISOString().slice(0, 10)}.csv`, lines);
+  }
+
+  // ----------------------------------------------------------------------
+  // RSBSA FARMER CRUD HELPERS
+  // ----------------------------------------------------------------------
+  function openEditFarmer(btn) {
+    const d = btn.dataset;
+    document.getElementById('editFarmerId').value = d.id;
+    document.getElementById('editRsbsa').value    = d.rsbsa;
+    document.getElementById('editFirst').value    = d.first;
+    document.getElementById('editMiddle').value   = d.middle;
+    document.getElementById('editLast').value     = d.last;
+    document.getElementById('editBrgy').value     = d.brgy;
+    document.getElementById('editAssoc').value    = (d.assoc && d.assoc !== '0') ? d.assoc : '';
+    document.getElementById('editArea').value     = d.area;
+    document.getElementById('editEco').value      = d.eco;
+    document.getElementById('editContact').value  = d.contact;
+    document.getElementById('editFarmerModal').style.display = 'flex';
+  }
+
+  function closeEditFarmer() {
+    const m = document.getElementById('editFarmerModal');
+    if (m) m.style.display = 'none';
+  }
+
+  function openDeleteFarmer(btn) {
+    document.getElementById('deleteFarmerId').value = btn.dataset.id;
+    document.getElementById('deleteFarmerName').textContent = btn.dataset.name;
+    document.getElementById('deleteFarmerRsbsa').textContent = btn.dataset.rsbsa;
+    document.getElementById('deleteFarmerModal').style.display = 'flex';
+  }
+
+  function closeDeleteFarmer() {
+    const m = document.getElementById('deleteFarmerModal');
+    if (m) m.style.display = 'none';
+  }
+
+  function filterFarmerDirectory() {
+    const q = (document.getElementById('farmerDirSearch')?.value || '').trim().toLowerCase();
+    const status = document.getElementById('farmerDirStatus')?.value || 'ALL';
+    let shown = 0;
+
+    document.querySelectorAll('#farmerDirTable tbody tr.farmer-row').forEach(tr => {
+      const matchesText = !q || tr.textContent.toLowerCase().includes(q);
+      const matchesStatus = status === 'ALL' || tr.dataset.status === status;
+      const show = matchesText && matchesStatus;
+      tr.style.display = show ? '' : 'none';
+      if (show) shown++;
+    });
+
+    const c = document.getElementById('farmerDirCount');
+    if (c) c.textContent = String(shown);
+  }
+
+  // Backdrop click closes the farmer modals
+  ['editFarmerModal', 'deleteFarmerModal', 'lotTraceModal'].forEach(id => {
+    const m = document.getElementById(id);
+    if (m) m.addEventListener('click', e => { if (e.target === m) m.style.display = 'none'; });
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      closeEditFarmer();
+      closeDeleteFarmer();
+      closeLotTraceModal();
+    }
+  });
+</script>
+
+<script>
+(function () {
+  const modal = document.getElementById('logoutConfirmModal');
+  const confirmBtn = document.getElementById('confirmLogoutBtn');
+  const cancelBtn = document.getElementById('cancelLogoutBtn');
+  if (!modal || !confirmBtn || !cancelBtn) return;
+
+  function openLogoutModal(url) {
+    confirmBtn.setAttribute('href', url || 'login.php?action=logout');
+    modal.style.display = 'flex';
+    cancelBtn.focus();
+  }
+
+  function closeLogoutModal() {
+    modal.style.display = 'none';
+  }
+
+  document.addEventListener('click', function (e) {
+    const trigger = e.target.closest('.js-logout-trigger');
+    if (trigger) {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetUrl = trigger.getAttribute('data-logout-url') || trigger.getAttribute('href') || 'login.php?action=logout';
+      openLogoutModal(targetUrl);
+      return;
+    }
+    if (e.target === modal) {
+      closeLogoutModal();
+    }
+  }, true);
+
+  cancelBtn.addEventListener('click', closeLogoutModal);
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && modal.style.display === 'flex') {
+      closeLogoutModal();
+    }
+  });
+})();
+</script>
 </body>
 </html>
