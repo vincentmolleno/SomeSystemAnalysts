@@ -13,8 +13,8 @@ date_default_timezone_set('Asia/Manila');
 
 // ---- Config ---------------------------------------------------------------
 $ALLOW_DEMO_SESSION = false;                 // true ONLY on a local dev machine
-$OMAG_LOGO = 'assets/omag-logo.png';         // drop your OMAg logo here
-$LGU_LOGO  = 'assets/labo-seal.png';         // drop the Municipality of Labo seal here
+$OMAG_LOGO = 'omag_logo.jpg';         // drop your OMAg logo here
+$LGU_LOGO  = 'lgu_labo.jpg';         // drop the Municipality of Labo seal here
 
 function logo_slot(string $src, string $alt, string $cls = 'w-9 h-9', string $fallback = 'LOGO'): string {
     $s = htmlspecialchars($src, ENT_QUOTES); $a = htmlspecialchars($alt, ENT_QUOTES); $f = htmlspecialchars($fallback);
@@ -3603,7 +3603,7 @@ $viability_logs     = $pdo->query("
       </head>
       <body>
         <div class="header">
-          <img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
+          <img src="${new URL(LGU_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:8px" onerror="this.remove()"><img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
           <h1>OFFICE OF THE MUNICIPAL AGRICULTURIST — LABO, CAMARINES NORTE</h1>
           <p>Palay Seed Distribution &amp; Traceability System &bull; Official Release Acknowledgment Slip</p>
         </div>
@@ -3627,6 +3627,7 @@ $viability_logs     = $pdo->query("
   // ----------------------------------------------------------------------
   const lotChainData = <?= json_encode($lotLookupMap) ?>;
   const OMAG_LOGO = <?= json_encode($OMAG_LOGO) ?>;
+  const LGU_LOGO  = <?= json_encode($LGU_LOGO) ?>;
 
   function filterTraceTable() {
     const q = (document.getElementById('traceSearch')?.value || '').trim().toLowerCase();
@@ -3757,7 +3758,7 @@ $viability_logs     = $pdo->query("
       </head>
       <body>
         <div class="header">
-          <img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
+          <img src="${new URL(LGU_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:8px" onerror="this.remove()"><img src="${new URL(OMAG_LOGO, location.href).href}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
           <h1>OFFICE OF THE MUNICIPAL AGRICULTURIST — LABO, CAMARINES NORTE</h1>
           <p>Palay Seed Distribution &amp; Traceability System &bull; Release Acknowledgment Slip</p>
         </div>

@@ -11,8 +11,8 @@ date_default_timezone_set('Asia/Manila');
 
 // ---- Config ---------------------------------------------------------------
 $ALLOW_DEMO_SESSION = false;                 // true ONLY on a local dev machine
-$OMAG_LOGO = 'assets/omag-logo.png';         // put the OMAg logo here
-$LGU_LOGO  = 'assets/labo-seal.png';         // put the Municipality of Labo seal here
+$OMAG_LOGO = 'omag_logo.jpg';         // put the OMAg logo here
+$LGU_LOGO  = 'lgu_labo.jpg';         // put the Municipality of Labo seal here
 const PASS_THRESHOLD = 85.0;                 // germination % needed to be Viable
 const RETEST_WARN_DAYS = 15;                 // "due soon" window
 const LOW_STOCK_BAGS = 5;                    // low-stock threshold (viable lots)
@@ -1268,6 +1268,7 @@ const testsByLot      = <?= json_encode($testsByLot) ?>;
 const farmerSeasonBags= <?= json_encode($farmerSeasonBags) ?>;
 const reportBarangays = <?= json_encode($status_report) ?>;
 const OMAG_LOGO       = <?= json_encode($OMAG_LOGO) ?>;
+const LGU_LOGO        = <?= json_encode($LGU_LOGO) ?>;
 const PASS = <?= (float)PASS_THRESHOLD ?>;
 const initialTab      = <?= json_encode($active_tab) ?>;
 
@@ -1504,6 +1505,7 @@ function openPrint(title, bodyHtml) {
   const win = window.open('', '_blank', 'width=800,height=640');
   if (!win) { alert('Please allow pop-ups to print.'); return; }
   const logo = new URL(OMAG_LOGO, location.href).href;
+  const lguLogo = new URL(LGU_LOGO, location.href).href;
   win.document.write(`<!DOCTYPE html><html><head><title>${esc(title)}</title><style>
     body{font-family:Arial,sans-serif;padding:28px;color:#0f172a}.header{border-bottom:2px solid #064e3b;padding-bottom:12px;margin-bottom:18px;overflow:hidden}
     .header h1{margin:0;font-size:17px;color:#064e3b}.header p{margin:4px 0 0;font-size:12px;color:#475569}
@@ -1512,7 +1514,7 @@ function openPrint(title, bodyHtml) {
     .box h3{margin:0 0 8px;font-size:11px;text-transform:uppercase;color:#64748b}.row{margin:5px 0}
     .sign{margin-top:44px;display:flex;justify-content:space-between;font-size:12px}.line{border-top:1px solid #334155;width:220px;padding-top:4px;text-align:center}
   </style></head><body>
-    <div class="header"><img src="${logo}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
+    <div class="header"><img src="${lguLogo}" alt="" style="height:56px;float:left;margin-right:8px" onerror="this.remove()"><img src="${logo}" alt="" style="height:56px;float:left;margin-right:12px" onerror="this.remove()">
       <h1>OFFICE OF THE MUNICIPAL AGRICULTURIST — LABO, CAMARINES NORTE</h1><p>Palay Seed Distribution &amp; Traceability System • Release Acknowledgment Slip</p></div>
     ${bodyHtml}
     <div class="sign"><div class="line">Farmer / Representative Signature</div><div class="line">OMAg Releasing Officer Signature</div></div>

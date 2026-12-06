@@ -25,6 +25,14 @@ if (isset($_GET['action']) && $_GET['action'] === 'logout') {
     exit;
 }
 
+$OMAG_LOGO = 'omag_logo.jpg';
+$LGU_LOGO  = 'lgu-labo.jpg';
+function logo_img(string $src, string $alt, string $fallbackIcon): string {
+    $s = htmlspecialchars($src, ENT_QUOTES); $a = htmlspecialchars($alt, ENT_QUOTES);
+    return '<span class="relative inline-flex w-14 h-14 shrink-0 items-center justify-center rounded-full bg-white shadow-md ring-2 ring-white/60 overflow-hidden">'
+         . '<i data-lucide="' . $fallbackIcon . '" class="w-6 h-6 text-emerald-700"></i>'
+         . '<img src="' . $s . '" alt="' . $a . '" class="absolute inset-0 h-full w-full object-contain bg-white p-0.5" onerror="this.remove()"></span>';
+}
 $loggedOut = isset($_GET['logged_out']) && $_GET['logged_out'] === '1';
 $serverError = isset($_GET['error']) ? trim((string) $_GET['error']) : '';
 ?>
@@ -42,7 +50,13 @@ $serverError = isset($_GET['error']) ? trim((string) $_GET['error']) : '';
   <style>
     body {
       font-family: 'Inter', sans-serif;
+      background: #3f8f2f url('assets/farm-bg.svg') center bottom / cover no-repeat fixed;
     }
+    body::before {
+      content: ''; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+      background: linear-gradient(180deg, rgba(6,78,59,.25) 0%, rgba(6,78,59,.10) 45%, rgba(6,40,30,.35) 100%);
+    }
+    body > * { position: relative; z-index: 1; }
     .bg-agri-pattern {
       background-color: #064e3b;
       background-image:
@@ -51,10 +65,10 @@ $serverError = isset($_GET['error']) ? trim((string) $_GET['error']) : '';
     }
   </style>
 </head>
-<body class="min-h-screen bg-slate-50 text-slate-800 antialiased flex items-center justify-center p-4 sm:p-6">
+<body class="min-h-screen text-slate-800 antialiased flex items-center justify-center p-4 sm:p-6">
 
   <!-- Main Container -->
-  <div class="w-full max-w-5xl bg-white rounded-2xl shadow-xl shadow-slate-200/80 border border-slate-200/80 overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[600px]">
+  <div class="w-full max-w-5xl bg-white/95 backdrop-blur-sm rounded-2xl shadow-2xl shadow-black/30 border border-white/60 overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[600px]">
 
     <!-- Left Branding Panel -->
     <div class="lg:col-span-5 bg-agri-pattern text-white p-8 sm:p-10 flex flex-col justify-between relative overflow-hidden">
@@ -66,10 +80,9 @@ $serverError = isset($_GET['error']) ? trim((string) $_GET['error']) : '';
       <!-- Top LGU Header -->
       <div>
         <div class="flex items-center gap-3 mb-8">
-          <div class="w-11 h-11 rounded-full bg-white/10 backdrop-blur-sm border border-white/20 flex items-center justify-center shadow-sm">
-            <i data-lucide="sprout" class="w-6 h-6 text-amber-400"></i>
-          </div>
-          <div>
+          <?= logo_img($LGU_LOGO, 'Municipality of Labo seal', 'landmark') ?>
+          <?= logo_img($OMAG_LOGO, 'OMAg logo', 'sprout') ?>
+          <div class="ml-1">
             <p class="text-[11px] font-semibold uppercase tracking-widest text-emerald-200">Municipality of Labo</p>
             <p class="text-xs text-emerald-100/80">Province of Camarines Norte</p>
           </div>

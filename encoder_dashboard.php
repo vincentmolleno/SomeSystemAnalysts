@@ -7,7 +7,8 @@ session_start();
 const DEV_MODE        = true;                    // set to false in production (enforces login)
 const APP_NAME        = 'OMAg Labo';
 const APP_SUBTITLE    = 'Palay Seed Data Encoding Console';
-const LOGO_PATH       = 'assets/img/logo.png';   // put your logo here (PNG/SVG, square works best)
+const LOGO_PATH       = 'omag_logo.jpg';  // OMAg logo (PNG/SVG, square works best)
+const LGU_LOGO_PATH   = 'lgu_labo.jpg';  // Municipality of Labo seal
 const LOW_STOCK_BAGS  = 50;                      // lots at/below this are flagged "low stock"
 const RETEST_WARN_DAYS = 30;                     // flag lots due for retesting within N days
 const MIN_VIABILITY   = 80.0;                    // minimum % for a lot to be marked "Viable"
@@ -1045,6 +1046,7 @@ $seedTypes   = array_values(array_unique(array_column($varieties_list, 'seed_typ
         <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div class="print-only p-6 border-b border-slate-300">
             <div class="flex items-center gap-4">
+              <img src="<?= e(LGU_LOGO_PATH) ?>" alt="" class="w-16 h-16 object-contain" onerror="this.style.display='none'">
               <img src="<?= e(LOGO_PATH) ?>" alt="" class="w-16 h-16 object-contain" onerror="this.style.display='none'">
               <div>
                 <p class="text-base font-bold"><?= e(APP_NAME) ?> — Municipal Agriculture Office, Camarines Norte</p>
