@@ -8,7 +8,7 @@ $dbuser  = getenv('DB_USER') ?: 'root';
 $dbpass  = getenv('DB_PASS') ?: '';
 $charset = 'utf8mb4';
 
-$dsn = "mysql:host={$host};port={$port}dbname={$dbname};charset={$charset}";
+$dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset={$charset}";
 
 $options = [
     PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
