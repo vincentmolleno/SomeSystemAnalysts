@@ -56,7 +56,16 @@ function verify_csrf(): void {
 }
 
 // ---- Database -------------------------------------------------------------
-require_once __DIR__ . '/db.php';
+try {
+    $pdo = new PDO('mysql:host=localhost;dbname=seeds_labo;charset=utf8mb4', 'root', '', [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    error_log('Database connection failed: ' . $e->getMessage());
+    die('Unable to connect to the database. Please contact the system administrator.');
+}
 
 // ---- One-time flash data (Post/Redirect/Get) -----------------------------
 $allowedTabs = ['dashboard', 'viability', 'alerts', 'recommendation', 'traceability', 'feedback', 'lookup', 'reports'];
@@ -465,10 +474,13 @@ $navItems = [
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Agriculturist Console | OMAg Labo — Palay Seed System</title>
+  <link rel="icon" type="image/jpeg" href="omag_logo.jpg">
+  <link rel="shortcut icon" href="omag_logo.jpg">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -1136,7 +1148,7 @@ $navItems = [
               <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-600"></span>Rainfed-Upland</span>
             </div>
           </div>
-          <div id="agriMap" class="h-[360px] w-full z-10"></div>
+          <div id="agriMap" class="h-[480px] w-full z-10"></div>
         </div>
 
         <div class="no-print card p-4 space-y-3">
@@ -1144,6 +1156,7 @@ $navItems = [
             <div><h2 class="text-sm font-bold text-slate-900">Status Report</h2><p class="text-xs text-slate-500">Pick a period, filter rows, then print or export.</p></div>
             <div class="flex items-center gap-2">
               <button type="button" class="btn-ghost py-2" onclick="exportTableCsv('financialReportTable', 'barangay_status_report')"><i data-lucide="download" class="w-3.5 h-3.5 text-emerald-700"></i>Export CSV</button>
+              <button type="button" class="btn-ghost py-2" onclick="exportReportPdf()"><i data-lucide="file-down" class="w-3.5 h-3.5 text-emerald-700"></i>Export PDF</button>
               <button type="button" class="btn-primary py-2" onclick="window.print()"><i data-lucide="printer" class="w-3.5 h-3.5"></i>Print / Save as PDF</button>
             </div>
           </div>
@@ -1175,7 +1188,7 @@ $navItems = [
             <div class="mt-4 text-center"><h3 class="text-base font-bold uppercase tracking-wide">Palay Seed Distribution &amp; Operational Status Report</h3><p class="text-xs text-slate-600 mt-0.5">Reporting Period: <strong><?= h($periodLabel) ?></strong></p></div>
             <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-1 text-[11px] text-slate-600 border border-slate-300 rounded-lg px-4 py-2.5">
               <p><span class="font-semibold text-slate-800">Report No.:</span> <?= $repCode ?></p><p><span class="font-semibold text-slate-800">Generated:</span> <?= date('F d, Y h:i A') ?></p>
-              <p><span class="font-semibold text-slate-800">Prepared By:</span> <?= h($_SESSION['full_name'] ?? '') ?></p><p><span class="font-semibold text-slate-800">Cancelled releases:</span> excluded</p>
+              <p><span class="font-semibold text-slate-800">Prepared By:</span> Fermin V. Loredo</p><p><span class="font-semibold text-slate-800">Cancelled releases:</span> excluded</p>
             </div>
           </div>
           <div class="px-6 py-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50/60 border-b border-slate-200">
@@ -1207,7 +1220,7 @@ $navItems = [
           <div class="px-6 py-6 border-t border-slate-200 text-xs">
             <p class="text-[11px] text-slate-500 mb-8"><em>Certification:</em> This report is a true and correct summary of the rice area registry and seed distribution transactions recorded in the OMAg Labo Palay Seed System as of <?= date('F d, Y') ?>.</p>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-8">
-              <?php foreach ([['Prepared by:', $_SESSION['full_name'] ?? '', $_SESSION['position'] ?? ''], ['Reviewed / Verified by:', '______________________', 'Agricultural Technologist'], ['Approved by:', '______________________', 'Municipal Agriculturist']] as $sig): ?>
+              <?php foreach ([['Prepared by:', 'Fermin V. Loredo', 'Acting Municipal Agriculturist']] as $sig): ?>
                 <div><p class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-8"><?= h($sig[0]) ?></p><div class="border-t border-slate-700 pt-1.5 text-center"><p class="font-bold"><?= h($sig[1]) ?></p><p class="text-[11px] text-slate-500"><?= h($sig[2]) ?></p><p class="text-[10px] text-slate-400">Signature over printed name / Date</p></div></div>
               <?php endforeach; ?>
             </div>
@@ -1283,7 +1296,7 @@ function switchTab(key) {
   const el = $('tab-' + key); if (el) el.classList.add('active');
   $('pageTitle').textContent = tabTitles[key] || 'Agriculturist Console';
   toggleMobileSidebar(false);
-  if (key === 'reports' && window.agriMap) setTimeout(() => window.agriMap.invalidateSize(), 150);
+  if (key === 'reports' && window.agriMap) setTimeout(() => { window.agriMap.invalidateSize(); if (window.agriBounds.length) window.agriMap.fitBounds(window.agriBounds, {padding: [25, 25]}); }, 150);
   window.scrollTo({top: 0});
 }
 
@@ -1574,18 +1587,25 @@ function filterReport() {
 function resetReportFilters() { $('reportSearch').value = ''; $('reportEco').value = 'ALL'; $('reportAct').value = 'ALL'; filterReport(); }
 
 /* ---------- map (uses latitude/longitude columns if present; otherwise schematic ring) ---------- */
+const LABO_COORDS = {1:[14.1511,122.8355],2:[14.1626,122.5965],3:[14.2162,122.8332],4:[14.0841,122.7368],5:[14.2018,122.8308],6:[14.1759,122.6269],7:[14.2047,122.5956],8:[14.1893,122.6262],9:[14.1697,122.8458],10:[14.1452,122.8445],11:[14.1884,122.462],12:[14.1064,122.7589],13:[14.1369,122.7881],14:[14.169,122.8301],15:[14.1476,122.5332],16:[14.1842,122.8401],17:[14.1528,122.7595],18:[14.1682,122.5621],19:[14.1933,122.7189],20:[14.1466,122.824],21:[14.1076,122.6264],22:[14.1532,122.6503],23:[14.1897,122.8421],24:[14.1569,122.8616],25:[14.1906,122.4904],26:[14.1568,122.8312],27:[14.1382,122.8597],28:[14.1562,122.8295],29:[14.0607,122.8121],30:[14.1203,122.8161],31:[14.136,122.8315],32:[14.1722,122.6653],33:[14.1989,122.8002],34:[14.125,122.745],35:[14.1517,122.8459],36:[14.1637,122.6169],37:[14.1098,122.5786],38:[14.1415,122.5805],39:[14.1617,122.7282],40:[14.1672,122.8119],41:[14.1372,122.7668],42:[14.1127,122.7847],43:[14.0998,122.6889],44:[14.1631,122.7837],45:[14.1534,122.8286],46:[14.1104,122.8256],47:[14.1529,122.83],48:[14.183,122.8576],49:[14.1626,122.6912],50:[14.1824,122.7842],51:[14.1876,122.5077],52:[14.0929,122.7844]}; // real barangay centroids (Malangcao-Basud #34 is approximate)
+window.agriBounds = [];
 window.agriMap = L.map('agriMap').setView([14.1558, 122.8300], 11);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '&copy; OpenStreetMap contributors'}).addTo(window.agriMap);
 reportBarangays.forEach((b, idx) => {
   let lat = parseFloat(b.latitude), lng = parseFloat(b.longitude);
+  const gc = LABO_COORDS[b.brgy_number];
+  if ((isNaN(lat) || isNaN(lng)) && gc) { lat = gc[0]; lng = gc[1]; }
   if (isNaN(lat) || isNaN(lng)) {
     const a = (idx / reportBarangays.length) * Math.PI * 2, r = 0.015 + ((idx % 5) * 0.016);
     lat = 14.1558 + Math.sin(a) * r; lng = 122.8300 + Math.cos(a) * r;
   }
+  window.agriBounds.push([lat, lng]);
   const color = {'Irrigated': '#059669', 'Rainfed-Lowland': '#d97706', 'Rainfed-Upland': '#0284c7'}[b.dominant_ecosystem] || '#64748b';
   L.circleMarker([lat, lng], {radius: Math.max(6, Math.min(16, Math.sqrt(parseFloat(b.total_ha) || 1) * 1.1)), fillColor: color, color: '#fff', weight: 1.5, fillOpacity: .88})
     .addTo(window.agriMap).bindPopup(`<div style="font-family:Inter,sans-serif;font-size:12px;min-width:170px"><strong>#${esc(b.brgy_number)} ${esc(b.barangay_name)}</strong><br><span style="color:${color};font-weight:600">${esc(b.dominant_ecosystem)}</span><hr style="margin:4px 0">Total area: <b>${fmt(b.total_ha)} ha</b><br>Released: <b>${esc(b.total_bags_distributed)} bags</b> (${money(b.total_cost_php)})<br>Farmers served: <b>${esc(b.total_farmers_served)}</b></div>`);
 });
+
+if (window.agriBounds.length) window.agriMap.fitBounds(window.agriBounds, {padding: [25, 25]});
 
 /* ---------- init ---------- */
 renderRecommendation(false, null);
@@ -1606,6 +1626,25 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLotModa
   cancelBtn.addEventListener('click', close);
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && modal.style.display === 'flex') close(); });
 })();
+</script>
+<script>
+/* Export the official report sheet straight to a PDF file (landscape A4). */
+function exportReportPdf() {
+  const el = document.getElementById('officialReportSheet');
+  if (!window.html2pdf) { alert('The PDF library could not be loaded. Please check your internet connection and try again.'); return; }
+  const wrap = el.querySelector('.overflow-x-auto');
+  const prevW = el.style.width, prevO = wrap ? wrap.style.overflow : '';
+  const w = Math.max(el.scrollWidth, wrap ? wrap.scrollWidth : 0, 1100);
+  el.style.width = w + 'px'; if (wrap) wrap.style.overflow = 'visible';
+  html2pdf().set({
+    margin: [8, 8, 8, 8],
+    filename: 'OMAg_Status_Report_' + new Date().toISOString().slice(0, 10) + '.pdf',
+    image: { type: 'jpeg', quality: 0.98 },
+    html2canvas: { scale: 2, useCORS: true, scrollX: 0, scrollY: 0, windowWidth: w + 40 },
+    jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' },
+    pagebreak: { mode: ['css', 'legacy'], avoid: ['tr'] }
+  }).from(el).save().finally(() => { el.style.width = prevW; if (wrap) wrap.style.overflow = prevO; });
+}
 </script>
 </body>
 </html>

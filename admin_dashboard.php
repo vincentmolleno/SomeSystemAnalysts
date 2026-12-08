@@ -52,7 +52,23 @@ function verify_csrf(): void {
     }
 }
 
-require_once __DIR__ . '/db.php';
+// Database connection to seeds_labo
+$host    = 'localhost';
+$dbname  = 'seeds_labo';
+$dbuser  = 'root';
+$dbpass  = '';
+$charset = 'utf8mb4';
+
+try {
+    $pdo = new PDO("mysql:host={$host};dbname={$dbname};charset={$charset}", $dbuser, $dbpass, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    error_log("Database connection failed: " . $e->getMessage());
+    die("Unable to connect to the database. Please contact the system administrator.");
+}
 
 // ---------------------------------------------------------------------------
 // ONE-TIME FLASH DATA (Post/Redirect/Get): read once, then clear immediately
@@ -865,11 +881,14 @@ $viability_logs     = $pdo->query("
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Admin Console | OMAg Labo — Palay Seed System</title>
+  <link rel="icon" type="image/jpeg" href="omag_logo.jpg">
+  <link rel="shortcut icon" href="omag_logo.jpg">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -1176,7 +1195,7 @@ $viability_logs     = $pdo->query("
                 <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-600"></span> Rainfed-Upland</span>
               </div>
             </div>
-            <div id="laboMap" class="h-[420px] w-full z-10 flex-1"></div>
+            <div id="laboMap" class="h-[480px] w-full z-10 flex-1"></div>
           </div>
 
           <div class="lg:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 flex flex-col justify-between">
@@ -2201,6 +2220,7 @@ $viability_logs     = $pdo->query("
             </div>
             <div class="flex items-center gap-2">
               <button type="button" onclick="exportFinancialReportCsv()" class="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"><i data-lucide="download" class="w-3.5 h-3.5 text-emerald-700"></i><span>Export CSV</span></button>
+              <button type="button" onclick="exportReportPdf()" class="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"><i data-lucide="file-down" class="w-3.5 h-3.5 text-emerald-700"></i><span>Export PDF</span></button>
               <button type="button" onclick="window.print()" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-lg cursor-pointer"><i data-lucide="printer" class="w-3.5 h-3.5"></i><span>Print / Save as PDF</span></button>
             </div>
           </div>
@@ -2261,7 +2281,7 @@ $viability_logs     = $pdo->query("
             <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-1 text-[11px] text-slate-600 border border-slate-300 rounded-lg px-4 py-2.5">
               <p><span class="font-semibold text-slate-800">Report No.:</span> <?= $repCode ?></p>
               <p><span class="font-semibold text-slate-800">Date Generated:</span> <?= date('F d, Y h:i A') ?></p>
-              <p><span class="font-semibold text-slate-800">Prepared By:</span> <?= htmlspecialchars($_SESSION['full_name'] ?? 'OMAg Admin') ?></p>
+              <p><span class="font-semibold text-slate-800">Prepared By:</span> Fermin V. Loredo</p>
               <p><span class="font-semibold text-slate-800">Cancelled releases:</span> excluded</p>
             </div>
           </div>
@@ -2377,9 +2397,7 @@ $viability_logs     = $pdo->query("
             <p class="text-[11px] text-slate-500 mb-8"><em>Certification:</em> I certify that this report is a true and correct summary of the rice area registry and seed distribution transactions recorded in the OMAg Labo Palay Seed System as of <?= date('F d, Y') ?>.</p>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-8">
               <?php foreach ([
-                ['Prepared by:', $_SESSION['full_name'] ?? 'Authorized OMAg Staff', $_SESSION['position'] ?? 'Seed Coordinator'],
-                ['Reviewed / Verified by:', '______________________', 'Agricultural Technologist'],
-                ['Approved by:', '______________________', 'Municipal Agriculturist'],
+                ['Prepared by:', 'Fermin V. Loredo', 'Acting Municipal Agriculturist'],
               ] as $sig): ?>
                 <div>
                   <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-8"><?= $sig[0] ?></p>
@@ -3141,7 +3159,7 @@ $viability_logs     = $pdo->query("
     document.getElementById('pageTitle').textContent = tabTitles[tabKey] || 'Admin Console';
     toggleMobileSidebar(false);
     if (tabKey === 'overview' && window.laboMapInstance) {
-      setTimeout(() => window.laboMapInstance.invalidateSize(), 150);
+      setTimeout(() => { window.laboMapInstance.invalidateSize(); if (window.laboBounds && window.laboBounds.length) window.laboMapInstance.fitBounds(window.laboBounds, { padding: [25, 25] }); }, 150);
     }
   }
 
@@ -3175,6 +3193,8 @@ $viability_logs     = $pdo->query("
   const barangaysData = <?= json_encode($financial_report) ?>;
   const varietiesData = <?= json_encode($varieties_list) ?>;
 
+  const LABO_COORDS = {1:[14.1511,122.8355],2:[14.1626,122.5965],3:[14.2162,122.8332],4:[14.0841,122.7368],5:[14.2018,122.8308],6:[14.1759,122.6269],7:[14.2047,122.5956],8:[14.1893,122.6262],9:[14.1697,122.8458],10:[14.1452,122.8445],11:[14.1884,122.462],12:[14.1064,122.7589],13:[14.1369,122.7881],14:[14.169,122.8301],15:[14.1476,122.5332],16:[14.1842,122.8401],17:[14.1528,122.7595],18:[14.1682,122.5621],19:[14.1933,122.7189],20:[14.1466,122.824],21:[14.1076,122.6264],22:[14.1532,122.6503],23:[14.1897,122.8421],24:[14.1569,122.8616],25:[14.1906,122.4904],26:[14.1568,122.8312],27:[14.1382,122.8597],28:[14.1562,122.8295],29:[14.0607,122.8121],30:[14.1203,122.8161],31:[14.136,122.8315],32:[14.1722,122.6653],33:[14.1989,122.8002],34:[14.125,122.745],35:[14.1517,122.8459],36:[14.1637,122.6169],37:[14.1098,122.5786],38:[14.1415,122.5805],39:[14.1617,122.7282],40:[14.1672,122.8119],41:[14.1372,122.7668],42:[14.1127,122.7847],43:[14.0998,122.6889],44:[14.1631,122.7837],45:[14.1534,122.8286],46:[14.1104,122.8256],47:[14.1529,122.83],48:[14.183,122.8576],49:[14.1626,122.6912],50:[14.1824,122.7842],51:[14.1876,122.5077],52:[14.0929,122.7844]}; // real barangay centroids (Malangcao-Basud #34 is approximate)
+  window.laboBounds = [];
   window.laboMapInstance = L.map('laboMap').setView([14.1558, 122.8300], 11);
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; OpenStreetMap contributors'
@@ -3183,8 +3203,10 @@ $viability_logs     = $pdo->query("
   barangaysData.forEach((b, idx) => {
     const angle = (idx / barangaysData.length) * Math.PI * 2;
     const radius = 0.015 + ((idx % 5) * 0.016);
-    const lat = 14.1558 + Math.sin(angle) * radius;
-    const lng = 122.8300 + Math.cos(angle) * radius;
+    const gc = LABO_COORDS[b.brgy_number];
+    const lat = gc ? gc[0] : 14.1558 + Math.sin(angle) * radius;
+    const lng = gc ? gc[1] : 122.8300 + Math.cos(angle) * radius;
+    window.laboBounds.push([lat, lng]);
 
     let color = '#64748b';
     if (b.dominant_ecosystem === 'Irrigated') color = '#059669';
@@ -3208,6 +3230,8 @@ $viability_logs     = $pdo->query("
       </div>
     `);
   });
+
+  if (window.laboBounds.length) window.laboMapInstance.fitBounds(window.laboBounds, { padding: [25, 25] });
 
   // ----------------------------------------------------------------------
   // ALERTS TAB
@@ -4011,6 +4035,25 @@ $viability_logs     = $pdo->query("
     }
   });
 })();
+</script>
+<script>
+/* Export the official report sheet straight to a PDF file (landscape A4). */
+function exportReportPdf() {
+  const el = document.getElementById('officialReportSheet');
+  if (!window.html2pdf) { alert('The PDF library could not be loaded. Please check your internet connection and try again.'); return; }
+  const wrap = el.querySelector('.overflow-x-auto');
+  const prevW = el.style.width, prevO = wrap ? wrap.style.overflow : '';
+  const w = Math.max(el.scrollWidth, wrap ? wrap.scrollWidth : 0, 1100);
+  el.style.width = w + 'px'; if (wrap) wrap.style.overflow = 'visible';
+  html2pdf().set({
+    margin: [8, 8, 8, 8],
+    filename: 'OMAg_Status_Report_' + new Date().toISOString().slice(0, 10) + '.pdf',
+    image: { type: 'jpeg', quality: 0.98 },
+    html2canvas: { scale: 2, useCORS: true, scrollX: 0, scrollY: 0, windowWidth: w + 40 },
+    jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' },
+    pagebreak: { mode: ['css', 'legacy'], avoid: ['tr'] }
+  }).from(el).save().finally(() => { el.style.width = prevW; if (wrap) wrap.style.overflow = prevO; });
+}
 </script>
 </body>
 </html>

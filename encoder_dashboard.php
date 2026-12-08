@@ -45,7 +45,16 @@ if (empty($_SESSION['csrf'])) {
 /* ============================================================================
    DATABASE
    ============================================================================ */
-require_once __DIR__ . '/db.php';
+try {
+    $pdo = new PDO('mysql:host=localhost;dbname=seeds_labo;charset=utf8mb4', 'root', '', [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    error_log($e->getMessage());
+    die('Database connection failed. Please contact the system administrator.');
+}
 
 /* ============================================================================
    HELPERS
@@ -511,6 +520,8 @@ $seedTypes   = array_values(array_unique(array_column($varieties_list, 'seed_typ
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Encoder Console | <?= e(APP_NAME) ?> — Palay Seed System</title>
+  <link rel="icon" type="image/jpeg" href="omag_logo.jpg">
+  <link rel="shortcut icon" href="omag_logo.jpg">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
