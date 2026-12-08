@@ -15,7 +15,7 @@ $options = [
     PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     PDO::ATTR_EMULATE_PREPARES   => false,
 	
-		// Enable SSL/TLS for TiDB Cloud
+	// Enable SSL/TLS for TiDB Cloud
     PDO::MYSQL_ATTR_SSL_CA => getenv('DB_SSL_CA') ?: '/etc/ssl/certs/ca-certificates.crt',
 ];
 

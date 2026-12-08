@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/db.php';
 session_start();
 
 /* ============================================================================
@@ -42,19 +43,6 @@ if (empty($_SESSION['csrf'])) {
     $_SESSION['csrf'] = bin2hex(random_bytes(32));
 }
 
-/* ============================================================================
-   DATABASE
-   ============================================================================ */
-try {
-    $pdo = new PDO('mysql:host=localhost;dbname=seeds_labo;charset=utf8mb4', 'root', '', [
-        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES   => false,
-    ]);
-} catch (PDOException $e) {
-    error_log($e->getMessage());
-    die('Database connection failed. Please contact the system administrator.');
-}
 
 /* ============================================================================
    HELPERS
