@@ -1,5 +1,4 @@
 <?php
-require_once __DIR__ . '/db.php';
 if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.use_strict_mode', '1');
     session_start();
@@ -26,6 +25,27 @@ if ((int)$_SESSION['login_failures']['locked_until'] > time()) {
     exit;
 }
 
+// Database configuration for seeds_labo
+$host    = 'localhost';
+$dbname  = 'seeds_labo';
+$dbuser  = 'root';
+$dbpass  = '';
+$charset = 'utf8mb4';
+
+$dsn = "mysql:host={$host};dbname={$dbname};charset={$charset}";
+$options = [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_EMULATE_PREPARES   => false,
+];
+
+try {
+    $pdo = new PDO($dsn, $dbuser, $dbpass, $options);
+} catch (PDOException $e) {
+    error_log('Database connection error: ' . $e->getMessage());
+    header('Location: login.php?error=' . urlencode('Unable to connect to the database. Please contact the system administrator.'));
+    exit;
+}
 
 $username = trim((string)($_POST['username'] ?? ''));
 $password = (string)($_POST['password'] ?? '');

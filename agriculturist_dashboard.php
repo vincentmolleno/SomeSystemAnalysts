@@ -1,5 +1,4 @@
 <?php
-require_once __DIR__ . '/db.php';
 if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.use_strict_mode', '1');
     session_start();
@@ -56,6 +55,17 @@ function verify_csrf(): void {
     }
 }
 
+// ---- Database -------------------------------------------------------------
+try {
+    $pdo = new PDO('mysql:host=localhost;dbname=seeds_labo;charset=utf8mb4', 'root', '', [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+} catch (PDOException $e) {
+    error_log('Database connection failed: ' . $e->getMessage());
+    die('Unable to connect to the database. Please contact the system administrator.');
+}
 
 // ---- One-time flash data (Post/Redirect/Get) -----------------------------
 $allowedTabs = ['dashboard', 'viability', 'alerts', 'recommendation', 'traceability', 'feedback', 'lookup', 'reports'];
